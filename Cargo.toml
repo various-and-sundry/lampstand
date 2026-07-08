@@ -1,0 +1,18 @@
+[package]
+name = "lampstand"
+version = "0.1.0"
+edition = "2021"
+description = "A keyboard-driven Bible study tool. Phase 1: data core + CLI."
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "=4.4.18", features = ["derive"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.31"
+dirs = "5"
+
+[profile.release]
+lto = true

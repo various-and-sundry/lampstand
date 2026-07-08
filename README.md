@@ -1,0 +1,87 @@
+# Lampstand
+
+A keyboard-driven Bible study tool for Linux, built for people who live in a
+tiling window manager. This is **phase 1 of 6**: the data core and a CLI that
+proves it — ingestion of public-domain texts into SQLite, a liberal reference
+parser (the future command-palette grammar), parallel-translation display,
+full-text search, and verse-anchored notes.
+
+## Build & bootstrap
+
+```sh
+cargo build --release
+sh data/fetch.sh          # downloads WEB, KJV, ASV (all public domain)
+cargo run --release -- ingest --format usfx --code WEB --name "World English Bible" data/eng-web.usfx.xml
+cargo run --release -- ingest --format osis --code KJV --name "King James Version" data/eng-kjv.osis.xml
+```
+
+The database lives at `$XDG_DATA_HOME/lampstand/lampstand.db` (override with
+`--db`).
+
+## Usage
+
+```sh
+lampstand get "jn3.16"                 # all translations, interleaved
+lampstand get "rom 8:28-30" -t WEB     # one translation
+lampstand get "gen 1:1-2:3" -t KJV     # cross-chapter ranges work
+lampstand get "1co13" --blocks         # per-translation blocks
+lampstand search "living water"        # FTS5 full-text search
+lampstand note add "jn 3:16" "houtos = manner, not degree"
+lampstand note ls "john 3"
+lampstand ls                           # ingested translations
+lampstand books                        # book abbreviations the parser knows
+```
+
+The reference parser accepts `John 3:16`, `jn3.16`, `1co13`, `II Cor 5.17`,
+`ps 1-3`, `first john 4:8`, and unambiguous prefixes of any book name.
+
+## Design decisions that matter later
+
+**Annotations anchor to the original language.** The `annotations` table
+supports two anchor kinds: `verse` (what the CLI writes today) and `token`.
+Token anchors will reference original-language word ids (e.g. ἠγάπησεν in
+John 3:16), and word-alignment data maps those to each English translation's
+words. That is how a comment on a sub-verse selection survives switching
+translations — and it is the same data that powers Logos-style hover
+highlighting between English and Greek/Hebrew. The `tokens` table exists now
+(empty) so phase 4/5 need no schema migration.
+
+**Everything is keyed to a canonical 66-book table** (`src/books.rs`), so
+translations from different sources with different naming conventions line up.
+
+**FTS5 is trigger-maintained**, so search stays consistent through
+re-ingestion.
+
+## Roadmap
+
+1. **Data core + CLI** — this. ✅
+2. **GUI shell** — splittable panes (`Ctrl+Enter` to split, `Alt+hjkl` to
+   move focus), a dmenu-style command palette for reference jumps and
+   commands, multiple translations side by side with synced scrolling.
+   Likely egui.
+3. **Notes & highlights in the GUI** — verse-level first, Markdown export.
+4. **Original languages** — ingest STEPBible TAGNT/TAHOT (CC BY 4.0: tagged
+   Greek/Hebrew with Strong's, lemma, morphology) into `tokens`; alignment
+   from the Berean Standard Bible interlinear tables and the Strong's-tagged
+   KJV; hover-highlight between panes; click-through to public-domain
+   lexicons (Strong's, Abbott-Smith, Dodson, abridged BDB).
+5. **Word-level annotations** (token anchors) + presentation mode: a
+   transparent draw-over-the-window overlay, `Esc` to clear, nothing stored.
+6. **Commentaries** (Matthew Henry, Gill, Barnes, JFB, Calvin — public
+   domain) and a SWORD module importer for the wider CrossWire library.
+
+## Source formats
+
+| Format | Flag | Notes |
+|---|---|---|
+| USFX | `--format usfx` | eBible.org XML; footnotes/cross-refs stripped |
+| OSIS | `--format osis` | SWORD ecosystem XML; milestone and container verses |
+| chapters-json | `--format chapters-json` | 66 books in canonical order, `{abbrev, chapters:[[...]]}` |
+
+Texts are fetched from [seven1m/open-bibles](https://github.com/seven1m/open-bibles)
+and [thiagobodruk/bible](https://github.com/thiagobodruk/bible). All included
+translations are public domain.
+
+## License
+
+MIT (code). Texts retain their own (public domain) status.
