@@ -13,7 +13,7 @@
 //!   comments will survive translation switching.
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 use crate::books::{self, Book};
@@ -133,7 +133,15 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub struct Highlight {
+    pub id: i64,
+    pub verse: u32,
+    pub verse_end: Option<u32>,
+    pub color: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Note {
     pub id: i64,
     pub book: u32,
@@ -145,6 +153,14 @@ pub struct Note {
 }
 
 impl Store {
+    /// Default database location: $XDG_DATA_HOME/lampstand/lampstand.db
+    pub fn default_path() -> std::path::PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("lampstand")
+            .join("lampstand.db")
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -217,6 +233,15 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM verses WHERE translation_id = ?1",
             params![translation_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn max_chapter(&self, translation_id: i64, book: u32) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(chapter), 1) FROM verses
+             WHERE translation_id = ?1 AND book = ?2",
+            params![translation_id, book],
             |r| r.get(0),
         )?)
     }
@@ -323,6 +348,165 @@ impl Store {
             params![r.book.ord, chapter, verse, r.end_verse, body],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Notes in one chapter, in verse order.
+    pub fn chapter_notes(&self, book: u32, chapter: u32) -> Result<Vec<Note>> {
+        let mut s = self.conn.prepare(
+            "SELECT id, book, chapter, verse, verse_end, body, created_at
+             FROM annotations WHERE kind = 'note' AND book = ?1 AND chapter = ?2
+             ORDER BY verse, id",
+        )?;
+        let rows = s
+            .query_map(params![book, chapter], |row| {
+                Ok(Note {
+                    id: row.get(0)?,
+                    book: row.get(1)?,
+                    chapter: row.get(2)?,
+                    verse: row.get(3)?,
+                    verse_end: row.get(4)?,
+                    body: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn chapter_highlights(&self, book: u32, chapter: u32) -> Result<Vec<Highlight>> {
+        let mut s = self.conn.prepare(
+            "SELECT id, verse, verse_end, COALESCE(color, 'yellow')
+             FROM annotations WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2
+             ORDER BY verse",
+        )?;
+        let rows = s
+            .query_map(params![book, chapter], |row| {
+                Ok(Highlight {
+                    id: row.get(0)?,
+                    verse: row.get(1)?,
+                    verse_end: row.get(2)?,
+                    color: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Replace the highlight on one verse: None clears, Some(color) sets.
+    pub fn set_highlight(
+        &self,
+        book: u32,
+        chapter: u32,
+        verse: u32,
+        color: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM annotations
+             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3",
+            params![book, chapter, verse],
+        )?;
+        if let Some(c) = color {
+            self.conn.execute(
+                "INSERT INTO annotations (kind, book, chapter, verse, anchor, color)
+                 VALUES ('highlight', ?1, ?2, ?3, 'verse', ?4)",
+                params![book, chapter, verse, c],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn highlight_color(&self, book: u32, chapter: u32, verse: u32) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT COALESCE(color, 'yellow') FROM annotations
+                 WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3
+                 LIMIT 1",
+                params![book, chapter, verse],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn add_note_at(&self, book: u32, chapter: u32, verse: u32, body: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO annotations (kind, book, chapter, verse, anchor, body)
+             VALUES ('note', ?1, ?2, ?3, 'verse', ?4)",
+            params![book, chapter, verse, body],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_note(&self, id: i64, body: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE annotations SET body = ?2 WHERE id = ?1",
+            params![id, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_annotation(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// First note exactly on (book, chapter, verse), if any.
+    pub fn note_on_verse(&self, book: u32, chapter: u32, verse: u32) -> Result<Option<Note>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, book, chapter, verse, verse_end, body, created_at
+             FROM annotations
+             WHERE kind = 'note' AND book = ?1 AND chapter = ?2 AND verse = ?3
+             ORDER BY id LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![book, chapter, verse], |row| {
+            Ok(Note {
+                id: row.get(0)?,
+                book: row.get(1)?,
+                chapter: row.get(2)?,
+                verse: row.get(3)?,
+                verse_end: row.get(4)?,
+                body: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                created_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Highlighted verses in a chapter: (verse, color).
+    pub fn highlights_for_chapter(&self, book: u32, chapter: u32) -> Result<Vec<(u32, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT verse, COALESCE(color, 'yellow') FROM annotations
+             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![book, chapter], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Toggle a highlight on a verse. Returns true if it is now on.
+    pub fn toggle_highlight(
+        &self,
+        book: u32,
+        chapter: u32,
+        verse: u32,
+        color: &str,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM annotations
+             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3",
+            params![book, chapter, verse],
+        )?;
+        if n > 0 {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO annotations (kind, book, chapter, verse, anchor, color)
+             VALUES ('highlight', ?1, ?2, ?3, 'verse', ?4)",
+            params![book, chapter, verse, color],
+        )?;
+        Ok(true)
     }
 
     /// Notes overlapping `reference`; all notes if `reference` is None.

@@ -1,10 +1,8 @@
 # Lampstand
 
 A keyboard-driven Bible study tool for Linux, built for people who live in a
-tiling window manager. This is **phase 1 of 6**: the data core and a CLI that
-proves it — ingestion of public-domain texts into SQLite, a liberal reference
-parser (the future command-palette grammar), parallel-translation display,
-full-text search, and verse-anchored notes.
+tiling window manager. Phases 1–2 of 6 are done: the data core + CLI, and a
+GUI shell with tiling panes and a dmenu-style command palette.
 
 ## Build & bootstrap
 
@@ -18,7 +16,40 @@ cargo run --release -- ingest --format osis --code KJV --name "King James Versio
 The database lives at `$XDG_DATA_HOME/lampstand/lampstand.db` (override with
 `--db`).
 
-## Usage
+## GUI
+
+```sh
+cargo build --release            # builds both `lampstand` and `lampstand-gui`
+./target/release/lampstand-gui
+```
+
+All panes show the same passage; each pane has its own translation. The
+layout is dwm-style master/stack: a master area on the left (`mfact` of the
+width) and a stack column on the right.
+
+| Key | Action |
+|---|---|
+| `g` or `Ctrl+P` | command palette: type `jn3.16` to jump, `/text` to search, `:cmd` |
+| `Ctrl+F` | palette straight into search mode |
+| `Ctrl+Enter` or `Alt+Shift+Enter` | new pane in the focused pane's channel (attaches as master) |
+| `Alt+Enter` | zoom: swap focused pane into master |
+| `Ctrl+W` | close pane |
+| `Alt+j` / `Alt+k` | focus next / previous pane |
+| `Alt+h` / `Alt+l` | shrink / grow the master area |
+| `Alt+i` / `Alt+d` | more / fewer master panes |
+| `Ctrl+T` | cycle focused pane's translation |
+| `Ctrl+H` / `Ctrl+L` | previous / next chapter |
+| `j k` arrows, `Space`, `PgUp/PgDn` | scroll |
+| `F1` | key reference |
+
+Palette commands: `:new` `:zoom` `:close` `:t KJV` `:sync` (toggle linked
+scrolling) `:help` `:q`.
+
+Linked scrolling is verse-anchored: non-focused panes follow the top visible
+verse of the focused pane, so parallel translations stay aligned even when
+their verse lengths differ.
+
+## CLI usage
 
 ```sh
 lampstand get "jn3.16"                 # all translations, interleaved
@@ -55,10 +86,8 @@ re-ingestion.
 ## Roadmap
 
 1. **Data core + CLI** — this. ✅
-2. **GUI shell** — splittable panes (`Ctrl+Enter` to split, `Alt+hjkl` to
-   move focus), a dmenu-style command palette for reference jumps and
-   commands, multiple translations side by side with synced scrolling.
-   Likely egui.
+2. **GUI shell** — egui; splittable panes, command palette, parallel
+   translations with verse-synced scrolling. ✅
 3. **Notes & highlights in the GUI** — verse-level first, Markdown export.
 4. **Original languages** — ingest STEPBible TAGNT/TAHOT (CC BY 4.0: tagged
    Greek/Hebrew with Strong's, lemma, morphology) into `tokens`; alignment
@@ -81,6 +110,12 @@ re-ingestion.
 Texts are fetched from [seven1m/open-bibles](https://github.com/seven1m/open-bibles)
 and [thiagobodruk/bible](https://github.com/thiagobodruk/bible). All included
 translations are public domain.
+
+## Toolchain note
+
+`Cargo.lock` pins some transitive dependencies so the project builds on
+Rust 1.75. On a newer toolchain everything works as-is; feel free to
+`cargo update` if you're on current stable.
 
 ## License
 

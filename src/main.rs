@@ -81,18 +81,16 @@ enum NoteCmd {
     Add { reference: String, body: String },
     /// List notes, optionally only those touching a reference
     Ls { reference: Option<String> },
-}
-
-fn default_db_path() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("lampstand")
-        .join("lampstand.db")
+    /// Export all notes as Markdown (stdout, or --out FILE)
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let db = cli.db.unwrap_or_else(default_db_path);
+    let db = cli.db.unwrap_or_else(Store::default_path);
     let mut store = Store::open(&db)?;
 
     match cli.cmd {
@@ -207,6 +205,30 @@ fn main() -> Result<()> {
                 let r = refparse::parse(&reference)?;
                 let id = store.add_note(&r, &body)?;
                 eprintln!("note {} added at {}", id, r);
+            }
+            NoteCmd::Export { out } => {
+                let notes = store.notes(None)?;
+                let mut md = String::from("# Lampstand notes\n");
+                let mut last = (0u32, 0u32);
+                for n in &notes {
+                    if (n.book, n.chapter) != last {
+                        md.push_str(&format!("\n## {} {}\n\n", book_name(n.book), n.chapter));
+                        last = (n.book, n.chapter);
+                    }
+                    let span = match n.verse_end {
+                        Some(e) if e != n.verse => format!("{}:{}-{}", n.chapter, n.verse, e),
+                        _ => format!("{}:{}", n.chapter, n.verse),
+                    };
+                    md.push_str(&format!("- **{}** — {}\n", span, n.body));
+                }
+                match out {
+                    Some(p) => {
+                        std::fs::write(&p, md)
+                            .with_context(|| format!("writing {}", p.display()))?;
+                        eprintln!("{} notes exported to {}", notes.len(), p.display());
+                    }
+                    None => print!("{}", md),
+                }
             }
             NoteCmd::Ls { reference } => {
                 let r = reference.as_deref().map(refparse::parse).transpose()?;
