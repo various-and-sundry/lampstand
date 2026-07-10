@@ -1,8 +1,9 @@
 # Lampstand
 
 A keyboard-driven Bible study tool for Linux, built for people who live in a
-tiling window manager. Phases 1–2 of 6 are done: the data core + CLI, and a
-GUI shell with tiling panes and a dmenu-style command palette.
+tiling window manager. Phases 1–3 of 6 are done: the data core + CLI, a GUI
+shell with dwm-style tiling panes, channels, and a dmenu-style command
+palette, and verse-anchored notes & highlights.
 
 ## Build & bootstrap
 
@@ -29,7 +30,7 @@ width) and a stack column on the right.
 
 | Key | Action |
 |---|---|
-| `g` or `Ctrl+P` | command palette: type `jn3.16` to jump, `/text` to search, `:cmd` |
+| `Space` or `Ctrl+P` | command palette: type `jn3.16` to jump, `/text` to search, `:cmd` |
 | `Ctrl+F` | palette straight into search mode |
 | `Ctrl+Enter` or `Alt+Shift+Enter` | new pane in the focused pane's channel (attaches as master) |
 | `Alt+Enter` | zoom: swap focused pane into master |
@@ -39,15 +40,27 @@ width) and a stack column on the right.
 | `Alt+i` / `Alt+d` | more / fewer master panes |
 | `Ctrl+T` | cycle focused pane's translation |
 | `Ctrl+H` / `Ctrl+L` | previous / next chapter |
-| `j k` arrows, `Space`, `PgUp/PgDn` | scroll |
+| `j` / `k` (or arrows) | move the verse cursor; synced panes keep it visible |
+| `g` / `G` | cursor to top / bottom of the chapter |
+| `v` | visual mode: selection extends with the cursor, `Esc` cancels |
+| `m` | toggle highlight on cursor/selection |
+| `n` | note on cursor/selection (Enter saves, Esc cancels) |
+| `Ctrl+N` or `:notes` | toggle this channel's notes pane |
+| `PgUp` / `PgDn` | page scroll (local to the focused pane) |
+| `Alt+1..9`, `Alt+0` | set focused pane's channel |
 | `F1` | key reference |
+
+In the notes pane: `j/k` move, `Enter` jumps to the note's verse, `e` edits,
+`d d` deletes. `:hl green` (yellow/green/blue/red/purple) recolors or creates
+a highlight. Annotations are verse-anchored, so they show in every
+translation. Export everything with `lampstand note export notes.md`.
 
 Palette commands: `:new` `:zoom` `:close` `:t KJV` `:sync` (toggle linked
 scrolling) `:help` `:q`.
 
-Linked scrolling is verse-anchored: non-focused panes follow the top visible
-verse of the focused pane, so parallel translations stay aligned even when
-their verse lengths differ.
+Linked scrolling follows the selected verse: panes on the same channel
+scroll just enough to keep the cursor verse visible, so parallel
+translations stay aligned even when their verse lengths differ.
 
 ## CLI usage
 
@@ -88,7 +101,8 @@ re-ingestion.
 1. **Data core + CLI** — this. ✅
 2. **GUI shell** — egui; splittable panes, command palette, parallel
    translations with verse-synced scrolling. ✅
-3. **Notes & highlights in the GUI** — verse-level first, Markdown export.
+3. **Notes & highlights in the GUI** — verse cursor, visual selection,
+   highlights, notes pane, Markdown export. ✅
 4. **Original languages** — ingest STEPBible TAGNT/TAHOT (CC BY 4.0: tagged
    Greek/Hebrew with Strong's, lemma, morphology) into `tokens`; alignment
    from the Berean Standard Bible interlinear tables and the Strong's-tagged

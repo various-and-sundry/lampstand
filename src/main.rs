@@ -10,7 +10,7 @@ use lampstand::store::{book_name, Store};
 #[command(
     name = "lampstand",
     version,
-    about = "A keyboard-driven Bible study tool (phase 1: data core + CLI)"
+    about = "A keyboard-driven Bible study tool (CLI)"
 )]
 struct Cli {
     /// Database path (default: $XDG_DATA_HOME/lampstand/lampstand.db)
@@ -25,7 +25,7 @@ struct Cli {
 enum Cmd {
     /// Import a translation from a source file
     Ingest {
-        /// Source format: 'usfx' or 'chapters-json'
+        /// Source format: 'usfx', 'osis', or 'chapters-json'
         #[arg(long)]
         format: Format,
         /// Short code, e.g. WEB, KJV
@@ -81,10 +81,13 @@ enum NoteCmd {
     Add { reference: String, body: String },
     /// List notes, optionally only those touching a reference
     Ls { reference: Option<String> },
-    /// Export all notes as Markdown (stdout, or --out FILE)
+    /// Export all notes as Markdown (to a file, or stdout if no path)
     Export {
-        #[arg(long)]
-        out: Option<PathBuf>,
+        /// Output file (stdout if omitted)
+        path: Option<PathBuf>,
+        /// Translation used to quote verse text under each note
+        #[arg(short = 't', long = "translation")]
+        translation: Option<String>,
     },
 }
 
@@ -137,7 +140,6 @@ fn main() -> Result<()> {
                     }
                 }
             } else {
-                // Interleaved: group by verse, one line per translation.
                 use std::collections::BTreeMap;
                 let mut grid: BTreeMap<(u32, u32), Vec<(String, String)>> = BTreeMap::new();
                 for t in &selected {
@@ -206,30 +208,6 @@ fn main() -> Result<()> {
                 let id = store.add_note(&r, &body)?;
                 eprintln!("note {} added at {}", id, r);
             }
-            NoteCmd::Export { out } => {
-                let notes = store.notes(None)?;
-                let mut md = String::from("# Lampstand notes\n");
-                let mut last = (0u32, 0u32);
-                for n in &notes {
-                    if (n.book, n.chapter) != last {
-                        md.push_str(&format!("\n## {} {}\n\n", book_name(n.book), n.chapter));
-                        last = (n.book, n.chapter);
-                    }
-                    let span = match n.verse_end {
-                        Some(e) if e != n.verse => format!("{}:{}-{}", n.chapter, n.verse, e),
-                        _ => format!("{}:{}", n.chapter, n.verse),
-                    };
-                    md.push_str(&format!("- **{}** — {}\n", span, n.body));
-                }
-                match out {
-                    Some(p) => {
-                        std::fs::write(&p, md)
-                            .with_context(|| format!("writing {}", p.display()))?;
-                        eprintln!("{} notes exported to {}", notes.len(), p.display());
-                    }
-                    None => print!("{}", md),
-                }
-            }
             NoteCmd::Ls { reference } => {
                 let r = reference.as_deref().map(refparse::parse).transpose()?;
                 for n in store.notes(r.as_ref())? {
@@ -245,6 +223,54 @@ fn main() -> Result<()> {
                         n.created_at,
                         n.body
                     );
+                }
+            }
+            NoteCmd::Export { path, translation } => {
+                // translation used for quoting: explicit, else WEB, else first
+                let tid = match translation {
+                    Some(c) => Some(store.translation_by_code(&c)?.id),
+                    None => {
+                        let all = store.translations()?;
+                        all.iter()
+                            .find(|t| t.code == "WEB")
+                            .or_else(|| all.first())
+                            .map(|t| t.id)
+                    }
+                };
+
+                let notes = store.notes(None)?;
+                let mut out = String::from("# Lampstand notes\n");
+                let mut last_book = 0u32;
+                for n in &notes {
+                    if n.book != last_book {
+                        out.push_str(&format!("\n## {}\n", book_name(n.book)));
+                        last_book = n.book;
+                    }
+                    let hi = n.verse_end.unwrap_or(n.verse);
+                    let span = if hi != n.verse {
+                        format!("{}:{}-{}", n.chapter, n.verse, hi)
+                    } else {
+                        format!("{}:{}", n.chapter, n.verse)
+                    };
+                    out.push_str(&format!("\n**{}**\n", span));
+                    if let Some(tid) = tid {
+                        let quoted: Vec<String> = (n.verse..=hi)
+                            .filter_map(|v| store.verse_text(tid, n.book, n.chapter, v))
+                            .collect();
+                        if !quoted.is_empty() {
+                            out.push_str(&format!("> {}\n", quoted.join(" ")));
+                        }
+                    }
+                    out.push_str(&format!("\n{}\n", n.body));
+                }
+
+                match path {
+                    Some(p) => {
+                        std::fs::write(&p, out)
+                            .with_context(|| format!("writing {}", p.display()))?;
+                        eprintln!("{} notes exported to {}", notes.len(), p.display());
+                    }
+                    None => print!("{}", out),
                 }
             }
         },

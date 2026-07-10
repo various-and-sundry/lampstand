@@ -1,19 +1,19 @@
 //! SQLite storage.
 //!
 //! Design note: the schema is written for where the project is going, not
-//! just for phase 1. In particular:
+//! just for the current phase. In particular:
 //!
 //! * `tokens` will hold word-level data for tagged texts (Greek/Hebrew with
 //!   Strong's + morphology, and aligned English translations). It is created
 //!   now, unused, so annotations can reference token anchors without a
 //!   migration later.
 //! * `annotations` anchors to (book, chapter, verse) plus an `anchor` kind.
-//!   `anchor = 'verse'` is what the CLI writes today; `anchor = 'token'`
-//!   with `token_ref` (original-language token ids) is how word-level
-//!   comments will survive translation switching.
+//!   `anchor = 'verse'` is what phase 3 writes; `anchor = 'token'` with
+//!   `token_ref` (original-language token ids) is how word-level comments
+//!   will survive translation switching in phase 5.
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::path::Path;
 
 use crate::books::{self, Book};
@@ -29,14 +29,14 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS translations (
     id       INTEGER PRIMARY KEY,
-    code     TEXT NOT NULL UNIQUE,       -- e.g. 'WEB', 'KJV'
+    code     TEXT NOT NULL UNIQUE,
     name     TEXT NOT NULL,
     language TEXT NOT NULL DEFAULT 'en',
     license  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS books (
-    ord       INTEGER PRIMARY KEY,       -- 1..66 canonical order
+    ord       INTEGER PRIMARY KEY,
     usfm      TEXT NOT NULL UNIQUE,
     name      TEXT NOT NULL,
     testament TEXT NOT NULL
@@ -55,19 +55,19 @@ CREATE TABLE IF NOT EXISTS verses (
 CREATE INDEX IF NOT EXISTS idx_verses_lookup
     ON verses (translation_id, book, chapter, verse);
 
--- Word-level data for tagged texts (phase 4+). Unused in phase 1.
+-- Word-level data for tagged texts (phase 4+). Unused so far.
 CREATE TABLE IF NOT EXISTS tokens (
     id             INTEGER PRIMARY KEY,
     translation_id INTEGER NOT NULL REFERENCES translations(id),
     book           INTEGER NOT NULL,
     chapter        INTEGER NOT NULL,
     verse          INTEGER NOT NULL,
-    position       INTEGER NOT NULL,     -- word index within the verse
-    surface        TEXT NOT NULL,        -- word as printed
-    strongs        TEXT,                 -- e.g. 'G0025'
+    position       INTEGER NOT NULL,
+    surface        TEXT NOT NULL,
+    strongs        TEXT,
     lemma          TEXT,
     morph          TEXT,
-    align_ref      TEXT,                 -- id(s) of source-language token(s)
+    align_ref      TEXT,
     UNIQUE (translation_id, book, chapter, verse, position)
 );
 
@@ -77,9 +77,9 @@ CREATE TABLE IF NOT EXISTS annotations (
     book       INTEGER NOT NULL REFERENCES books(ord),
     chapter    INTEGER NOT NULL,
     verse      INTEGER NOT NULL,
-    verse_end  INTEGER,                        -- inclusive; NULL = single verse
+    verse_end  INTEGER,
     anchor     TEXT NOT NULL DEFAULT 'verse',  -- 'verse' | 'token'
-    token_ref  TEXT,                           -- for anchor='token'
+    token_ref  TEXT,
     color      TEXT,
     body       TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -133,15 +133,7 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct Highlight {
-    pub id: i64,
-    pub verse: u32,
-    pub verse_end: Option<u32>,
-    pub color: String,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Note {
     pub id: i64,
     pub book: u32,
@@ -150,6 +142,25 @@ pub struct Note {
     pub verse_end: Option<u32>,
     pub body: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub id: i64,
+    pub kind: String, // 'note' | 'highlight'
+    pub book: u32,
+    pub chapter: u32,
+    pub verse: u32,
+    pub verse_end: Option<u32>,
+    pub color: Option<String>,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl Annotation {
+    pub fn covers(&self, verse: u32) -> bool {
+        verse >= self.verse && verse <= self.verse_end.unwrap_or(self.verse)
+    }
 }
 
 impl Store {
@@ -169,7 +180,6 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
-        // Seed the canonical book table (idempotent).
         {
             let mut stmt = conn.prepare(
                 "INSERT OR IGNORE INTO books (ord, usfm, name, testament) VALUES (?1, ?2, ?3, ?4)",
@@ -198,9 +208,9 @@ impl Store {
     }
 
     pub fn translations(&self) -> Result<Vec<Translation>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.code, t.name FROM translations t ORDER BY t.code",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, code, name FROM translations ORDER BY code")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(Translation {
@@ -246,7 +256,18 @@ impl Store {
         )?)
     }
 
-    // ----- passages --------------------------------------------------------
+    pub fn verse_text(&self, translation_id: i64, book: u32, chapter: u32, verse: u32) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT text FROM verses
+                 WHERE translation_id = ?1 AND book = ?2 AND chapter = ?3 AND verse = ?4",
+                params![translation_id, book, chapter, verse],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    // ----- passages ---------------------------------------------------------
 
     /// All verses of `reference` in one translation, in canonical order.
     pub fn passage(&self, translation_id: i64, r: &Reference) -> Result<Vec<VerseRow>> {
@@ -264,24 +285,23 @@ impl Store {
         let order = " ORDER BY chapter, verse";
 
         let rows = match (r.chapter, r.verse, r.end_chapter, r.end_verse) {
-            // whole book
             (None, ..) => {
                 let mut s = self.conn.prepare(&format!("{base}{order}"))?;
-                let rows = s.query_map(params![translation_id, book], map)?
+                let rows = s
+                    .query_map(params![translation_id, book], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
-            // whole chapter(s): "john 3", "ps 1-3"
             (Some(c), None, ec, _) => {
                 let ec = ec.unwrap_or(c);
-                let mut s = self.conn.prepare(&format!(
-                    "{base} AND chapter BETWEEN ?3 AND ?4{order}"
-                ))?;
-                let rows = s.query_map(params![translation_id, book, c, ec], map)?
+                let mut s = self
+                    .conn
+                    .prepare(&format!("{base} AND chapter BETWEEN ?3 AND ?4{order}"))?;
+                let rows = s
+                    .query_map(params![translation_id, book, c, ec], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
-            // verse or verse range, possibly cross-chapter
             (Some(c), Some(v), ec, ev) => {
                 let (ec, ev) = (ec.unwrap_or(c), ev.unwrap_or(v));
                 let mut s = self.conn.prepare(&format!(
@@ -289,7 +309,8 @@ impl Store {
                      AND (chapter > ?3 OR (chapter = ?3 AND verse >= ?4))
                      AND (chapter < ?5 OR (chapter = ?5 AND verse <= ?6)){order}"
                 ))?;
-                let rows = s.query_map(params![translation_id, book, c, v, ec, ev], map)?
+                let rows = s
+                    .query_map(params![translation_id, book, c, v, ec, ev], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
@@ -297,7 +318,7 @@ impl Store {
         Ok(rows)
     }
 
-    // ----- search -----------------------------------------------------------
+    // ----- search -------------------------------------------------------------
 
     pub fn search(
         &self,
@@ -330,7 +351,7 @@ impl Store {
         Ok(rows)
     }
 
-    // ----- notes ------------------------------------------------------------
+    // ----- notes (verse-anchored, CLI-facing) -----------------------------------
 
     pub fn add_note(&self, r: &Reference, body: &str) -> Result<i64> {
         let (Some(chapter), Some(verse)) = (r.chapter, r.verse) else {
@@ -342,171 +363,7 @@ impl Store {
         if r.end_chapter.is_some() && r.end_chapter != Some(chapter) {
             return Err(anyhow!("notes may not span chapters yet"));
         }
-        self.conn.execute(
-            "INSERT INTO annotations (kind, book, chapter, verse, verse_end, anchor, body)
-             VALUES ('note', ?1, ?2, ?3, ?4, 'verse', ?5)",
-            params![r.book.ord, chapter, verse, r.end_verse, body],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Notes in one chapter, in verse order.
-    pub fn chapter_notes(&self, book: u32, chapter: u32) -> Result<Vec<Note>> {
-        let mut s = self.conn.prepare(
-            "SELECT id, book, chapter, verse, verse_end, body, created_at
-             FROM annotations WHERE kind = 'note' AND book = ?1 AND chapter = ?2
-             ORDER BY verse, id",
-        )?;
-        let rows = s
-            .query_map(params![book, chapter], |row| {
-                Ok(Note {
-                    id: row.get(0)?,
-                    book: row.get(1)?,
-                    chapter: row.get(2)?,
-                    verse: row.get(3)?,
-                    verse_end: row.get(4)?,
-                    body: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    created_at: row.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn chapter_highlights(&self, book: u32, chapter: u32) -> Result<Vec<Highlight>> {
-        let mut s = self.conn.prepare(
-            "SELECT id, verse, verse_end, COALESCE(color, 'yellow')
-             FROM annotations WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2
-             ORDER BY verse",
-        )?;
-        let rows = s
-            .query_map(params![book, chapter], |row| {
-                Ok(Highlight {
-                    id: row.get(0)?,
-                    verse: row.get(1)?,
-                    verse_end: row.get(2)?,
-                    color: row.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Replace the highlight on one verse: None clears, Some(color) sets.
-    pub fn set_highlight(
-        &self,
-        book: u32,
-        chapter: u32,
-        verse: u32,
-        color: Option<&str>,
-    ) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM annotations
-             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3",
-            params![book, chapter, verse],
-        )?;
-        if let Some(c) = color {
-            self.conn.execute(
-                "INSERT INTO annotations (kind, book, chapter, verse, anchor, color)
-                 VALUES ('highlight', ?1, ?2, ?3, 'verse', ?4)",
-                params![book, chapter, verse, c],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn highlight_color(&self, book: u32, chapter: u32, verse: u32) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT COALESCE(color, 'yellow') FROM annotations
-                 WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3
-                 LIMIT 1",
-                params![book, chapter, verse],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
-    pub fn add_note_at(&self, book: u32, chapter: u32, verse: u32, body: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO annotations (kind, book, chapter, verse, anchor, body)
-             VALUES ('note', ?1, ?2, ?3, 'verse', ?4)",
-            params![book, chapter, verse, body],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    pub fn update_note(&self, id: i64, body: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE annotations SET body = ?2 WHERE id = ?1",
-            params![id, body],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_annotation(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
-        Ok(())
-    }
-
-    /// First note exactly on (book, chapter, verse), if any.
-    pub fn note_on_verse(&self, book: u32, chapter: u32, verse: u32) -> Result<Option<Note>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, book, chapter, verse, verse_end, body, created_at
-             FROM annotations
-             WHERE kind = 'note' AND book = ?1 AND chapter = ?2 AND verse = ?3
-             ORDER BY id LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map(params![book, chapter, verse], |row| {
-            Ok(Note {
-                id: row.get(0)?,
-                book: row.get(1)?,
-                chapter: row.get(2)?,
-                verse: row.get(3)?,
-                verse_end: row.get(4)?,
-                body: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                created_at: row.get(6)?,
-            })
-        })?;
-        Ok(rows.next().transpose()?)
-    }
-
-    /// Highlighted verses in a chapter: (verse, color).
-    pub fn highlights_for_chapter(&self, book: u32, chapter: u32) -> Result<Vec<(u32, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT verse, COALESCE(color, 'yellow') FROM annotations
-             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![book, chapter], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Toggle a highlight on a verse. Returns true if it is now on.
-    pub fn toggle_highlight(
-        &self,
-        book: u32,
-        chapter: u32,
-        verse: u32,
-        color: &str,
-    ) -> Result<bool> {
-        let n = self.conn.execute(
-            "DELETE FROM annotations
-             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2 AND verse = ?3",
-            params![book, chapter, verse],
-        )?;
-        if n > 0 {
-            return Ok(false);
-        }
-        self.conn.execute(
-            "INSERT INTO annotations (kind, book, chapter, verse, anchor, color)
-             VALUES ('highlight', ?1, ?2, ?3, 'verse', ?4)",
-            params![book, chapter, verse, color],
-        )?;
-        Ok(true)
+        self.add_note_at(r.book.ord, chapter, verse, r.end_verse, body)
     }
 
     /// Notes overlapping `reference`; all notes if `reference` is None.
@@ -528,8 +385,9 @@ impl Store {
             None => {
                 let mut s = self
                     .conn
-                    .prepare(&format!("{sel} ORDER BY book, chapter, verse"))?;
-                let rows = s.query_map([], map)?
+                    .prepare(&format!("{sel} ORDER BY book, chapter, verse, id"))?;
+                let rows = s
+                    .query_map([], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
@@ -543,15 +401,116 @@ impl Store {
                        AND chapter BETWEEN ?2 AND ?3
                        AND (?4 = 0 OR COALESCE(verse_end, verse) >= ?4)
                        AND (?5 = {umax} OR verse <= ?5)
-                     ORDER BY book, chapter, verse",
+                     ORDER BY book, chapter, verse, id",
                     umax = u32::MAX
                 ))?;
-                let rows = s.query_map(params![r.book.ord, c_lo, c_hi, v_lo, v_hi], map)?
+                let rows = s
+                    .query_map(params![r.book.ord, c_lo, c_hi, v_lo, v_hi], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
         };
         Ok(rows)
+    }
+
+    // ----- annotations (GUI-facing) ------------------------------------------
+
+    /// All annotations (notes and highlights) in one chapter.
+    pub fn chapter_annotations(&self, book: u32, chapter: u32) -> Result<Vec<Annotation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, book, chapter, verse, verse_end, color, body, created_at
+             FROM annotations WHERE book = ?1 AND chapter = ?2
+             ORDER BY verse, id",
+        )?;
+        let rows = stmt
+            .query_map(params![book, chapter], |r| {
+                Ok(Annotation {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    book: r.get(2)?,
+                    chapter: r.get(3)?,
+                    verse: r.get(4)?,
+                    verse_end: r.get(5)?,
+                    color: r.get(6)?,
+                    body: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    created_at: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Ids of highlights overlapping verses [lo, hi] in a chapter.
+    pub fn highlights_overlapping(
+        &self,
+        book: u32,
+        chapter: u32,
+        lo: u32,
+        hi: u32,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM annotations
+             WHERE kind = 'highlight' AND book = ?1 AND chapter = ?2
+               AND verse <= ?4 AND COALESCE(verse_end, verse) >= ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![book, chapter, lo, hi], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_highlight(
+        &self,
+        book: u32,
+        chapter: u32,
+        verse: u32,
+        verse_end: Option<u32>,
+        color: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO annotations (kind, book, chapter, verse, verse_end, anchor, color)
+             VALUES ('highlight', ?1, ?2, ?3, ?4, 'verse', ?5)",
+            params![book, chapter, verse, verse_end, color],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn add_note_at(
+        &self,
+        book: u32,
+        chapter: u32,
+        verse: u32,
+        verse_end: Option<u32>,
+        body: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO annotations (kind, book, chapter, verse, verse_end, anchor, body)
+             VALUES ('note', ?1, ?2, ?3, ?4, 'verse', ?5)",
+            params![book, chapter, verse, verse_end, body],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_note(&self, id: i64, body: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE annotations SET body = ?2 WHERE id = ?1",
+            params![id, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_annotation_color(&self, id: i64, color: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE annotations SET color = ?2 WHERE id = ?1",
+            params![id, color],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_annotation(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 

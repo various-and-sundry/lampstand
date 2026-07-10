@@ -1,10 +1,9 @@
-//! Lampstand GUI — phase 2 shell (master/stack layout, channels).
+//! Lampstand GUI — phases 2+3: master/stack panes, channels, annotations.
 //!
-//! Panes are grouped into channels 0-9 (dwm tags, roughly): panes on the
-//! same channel show the same passage and scroll together; different
-//! channels are independent. Jumps from the palette act on the focused
-//! pane's channel. A pane switching onto an unused channel brings its
-//! current passage with it.
+//! A verse cursor (j/k, g/G) drives everything: annotation targets it, and
+//! panes on the same channel scroll to keep the selected verse visible.
+//! `v` starts a visual selection, `m` toggles a highlight, `n` writes a
+//! note (top bar). Notes live in a notes pane (Ctrl+N / :notes).
 
 mod palette;
 mod panes;
@@ -13,17 +12,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
+use eframe::egui::text_edit::TextEditState;
+use eframe::egui::text_selection::CCursorRange;
 use eframe::egui::{
     self, Align, Color32, FontId, Key, Label, Modifiers, Rect, RichText, Stroke,
 };
-use eframe::egui::text::{LayoutJob, TextFormat};
 
 use lampstand::books;
 use lampstand::refparse::Reference;
-use lampstand::store::{book_name, Store, VerseRow};
+use lampstand::store::{book_name, Annotation, Store, VerseRow};
 
 use palette::{Action, Palette};
-use panes::Panes;
+use panes::{Pane, PaneKind, Panes};
 
 const ALT_SHIFT: Modifiers = Modifiers {
     ctrl: false,
@@ -33,9 +34,20 @@ const ALT_SHIFT: Modifiers = Modifiers {
     command: false,
 };
 
+const HL_COLORS: [&str; 5] = ["yellow", "green", "blue", "red", "purple"];
+
+fn hl_fill(name: &str) -> Color32 {
+    match name {
+        "green" => Color32::from_rgb(28, 60, 36),
+        "blue" => Color32::from_rgb(26, 46, 76),
+        "red" => Color32::from_rgb(76, 32, 32),
+        "purple" => Color32::from_rgb(56, 34, 74),
+        _ => Color32::from_rgb(72, 62, 22), // yellow (default)
+    }
+}
+
 /// Positive = scroll down.
 enum ScrollCmd {
-    Lines(f32),
     Page(f32),
 }
 
@@ -46,12 +58,14 @@ struct Channel {
     used: bool,
     book: u32,
     chapter: u32,
+    /// verse cursor: annotation target and the sync anchor for the channel
+    cursor: u32,
+    /// visual-mode anchor; selection = cursor..=sel_start (either order)
+    sel_start: Option<u32>,
     /// highlighted verse range from the last jump
     hl: Option<(u32, u32)>,
-    /// scroll panes of this channel to this verse this frame
+    /// scroll panes of this channel to this verse this frame (top-aligned)
     scroll_to: Option<u32>,
-    /// top visible verse of the focused pane (sync target)
-    anchor: Option<u32>,
 }
 
 impl Default for Channel {
@@ -60,11 +74,24 @@ impl Default for Channel {
             used: false,
             book: 43, // John
             chapter: 1,
+            cursor: 1,
+            sel_start: None,
             hl: None,
             scroll_to: None,
-            anchor: None,
         }
     }
+}
+
+/// The note-entry bar (create or edit).
+struct NoteInput {
+    editing: Option<i64>,
+    book: u32,
+    chapter: u32,
+    verse: u32,
+    verse_end: Option<u32>,
+    text: String,
+    /// place the text cursor at the end when the bar opens
+    place_cursor: bool,
 }
 
 struct App {
@@ -80,13 +107,23 @@ struct App {
     channels: [Channel; 10],
     /// chapter text, keyed (translation, book, chapter)
     cache: HashMap<(String, u32, u32), Rc<Vec<VerseRow>>>,
+    /// chapter annotations, keyed (book, chapter); cleared on any edit
+    ann_cache: HashMap<(u32, u32), Rc<Vec<Annotation>>>,
     /// scroll offset per pane id (explicit, so keyboard scrolling does not
     /// depend on egui's hover-based scroll routing)
     offsets: HashMap<u64, f32>,
+    /// max scroll offset per pane id (clamp: no scrolling past the end)
+    offsets_max: HashMap<u64, f32>,
 
     palette: Palette,
+    note_input: Option<NoteInput>,
+    /// annotation id armed for deletion (press d twice)
+    pending_delete: Option<i64>,
     sync: bool,
     pending_scroll: Option<ScrollCmd>,
+    /// the focused channel's cursor moved this frame: panes on that channel
+    /// scroll minimally to keep the selected verse visible
+    cursor_moved: bool,
     show_help: bool,
     status: String,
 }
@@ -121,16 +158,21 @@ impl App {
                 chs
             },
             cache: HashMap::new(),
+            ann_cache: HashMap::new(),
             offsets: HashMap::new(),
+            offsets_max: HashMap::new(),
             palette: Palette::default(),
+            note_input: None,
+            pending_delete: None,
             sync: true,
             pending_scroll: None,
+            cursor_moved: false,
             show_help: false,
             status: String::new(),
         }
     }
 
-    fn focused_pane(&self) -> Option<&panes::Pane> {
+    fn focused_pane(&self) -> Option<&Pane> {
         self.panes.find(self.focus)
     }
 
@@ -138,10 +180,28 @@ impl App {
         self.focused_pane().map(|p| p.channel).unwrap_or(0)
     }
 
-    fn focused_translation(&self) -> String {
+    fn focused_translation(&self) -> Option<String> {
         self.focused_pane()
-            .map(|p| p.translation.clone())
-            .unwrap_or_default()
+            .and_then(|p| p.translation().map(|s| s.to_string()))
+    }
+
+    /// Any translation usable for the focused channel (for cursor movement
+    /// and chapter extents): the focused pane's, else the first text pane on
+    /// the channel, else the first ingested.
+    fn channel_translation(&self, chan: u8) -> Option<String> {
+        if let Some(t) = self
+            .focused_pane()
+            .filter(|p| p.channel == chan)
+            .and_then(|p| p.translation())
+        {
+            return Some(t.to_string());
+        }
+        self.panes
+            .list
+            .iter()
+            .find(|p| p.channel == chan && !p.is_notes())
+            .and_then(|p| p.translation().map(|s| s.to_string()))
+            .or_else(|| self.codes.first().cloned())
     }
 
     /// Jump the focused pane's channel.
@@ -150,15 +210,17 @@ impl App {
         ch.used = true;
         ch.book = book;
         ch.chapter = chapter.max(1);
+        ch.cursor = verse.unwrap_or(1);
+        ch.sel_start = None;
         ch.hl = verse.map(|v| (v, verse_end.unwrap_or(v)));
         ch.scroll_to = Some(verse.unwrap_or(1));
-        ch.anchor = None;
     }
 
     fn chapter_nav(&mut self, delta: i64) {
-        let code = self.focused_translation();
+        let chan = self.focused_channel();
+        let Some(code) = self.channel_translation(chan) else { return };
         let Some(tid) = self.tids.get(&code).copied() else { return };
-        let ch = self.channels[self.focused_channel() as usize];
+        let ch = self.channels[chan as usize];
         let max = self.store.max_chapter(tid, ch.book).unwrap_or(1) as i64;
         let c = (ch.chapter as i64 + delta).clamp(1, max) as u32;
         if c != ch.chapter {
@@ -186,15 +248,149 @@ impl App {
         self.cache.get(&key).unwrap().clone()
     }
 
-    /// dwm spawn: new pane becomes master, inheriting the focused pane's
-    /// channel and translation.
+    fn anns_for(&mut self, book: u32, chapter: u32) -> Rc<Vec<Annotation>> {
+        let key = (book, chapter);
+        if !self.ann_cache.contains_key(&key) {
+            let rows = self.store.chapter_annotations(book, chapter).unwrap_or_default();
+            self.ann_cache.insert(key, Rc::new(rows));
+        }
+        self.ann_cache.get(&key).unwrap().clone()
+    }
+
+    fn chapter_notes(&mut self, book: u32, chapter: u32) -> Vec<Annotation> {
+        self.anns_for(book, chapter)
+            .iter()
+            .filter(|a| a.kind == "note")
+            .cloned()
+            .collect()
+    }
+
+    /// Selection range (lo, hi) on the focused channel: visual selection if
+    /// active, else just the cursor verse.
+    fn selection(&self) -> (u32, u32) {
+        let ch = self.channels[self.focused_channel() as usize];
+        match ch.sel_start {
+            Some(s) => (s.min(ch.cursor), s.max(ch.cursor)),
+            None => (ch.cursor, ch.cursor),
+        }
+    }
+
+    /// Move the verse cursor, clamped to the chapter's verses. Panes on the
+    /// channel follow the cursor, so there is no scrolling past the end.
+    fn move_cursor(&mut self, delta: i64) {
+        let chan = self.focused_channel();
+        let Some(code) = self.channel_translation(chan) else { return };
+        let ch = self.channels[chan as usize];
+        let verses = self.verses_for(&code, ch.book, ch.chapter);
+        if verses.is_empty() {
+            return;
+        }
+        let idx = verses
+            .iter()
+            .position(|v| v.verse >= ch.cursor)
+            .unwrap_or(verses.len() - 1) as i64;
+        let new = (idx + delta).clamp(0, verses.len() as i64 - 1) as usize;
+        self.channels[chan as usize].cursor = verses[new].verse;
+        self.cursor_moved = true;
+    }
+
+    /// g / G: cursor to the first / last verse of the chapter.
+    fn cursor_edge(&mut self, last: bool) {
+        let chan = self.focused_channel();
+        let Some(code) = self.channel_translation(chan) else { return };
+        let ch = self.channels[chan as usize];
+        let verses = self.verses_for(&code, ch.book, ch.chapter);
+        if verses.is_empty() {
+            return;
+        }
+        let idx = if last { verses.len() - 1 } else { 0 };
+        self.channels[chan as usize].cursor = verses[idx].verse;
+        self.cursor_moved = true;
+    }
+
+    /// `m` (or `:hl COLOR`): toggle/recolor highlights over the selection.
+    fn toggle_highlight(&mut self, color: Option<&str>) {
+        let chan = self.focused_channel() as usize;
+        let ch = self.channels[chan];
+        let (lo, hi) = self.selection();
+        let overlapping = self
+            .store
+            .highlights_overlapping(ch.book, ch.chapter, lo, hi)
+            .unwrap_or_default();
+        let result = match color {
+            Some(c) if !overlapping.is_empty() => overlapping
+                .iter()
+                .try_for_each(|id| self.store.set_annotation_color(*id, c)),
+            Some(c) => self
+                .store
+                .add_highlight(ch.book, ch.chapter, lo, (hi != lo).then_some(hi), c)
+                .map(|_| ()),
+            None if !overlapping.is_empty() => overlapping
+                .iter()
+                .try_for_each(|id| self.store.delete_annotation(*id)),
+            None => self
+                .store
+                .add_highlight(ch.book, ch.chapter, lo, (hi != lo).then_some(hi), "yellow")
+                .map(|_| ()),
+        };
+        if let Err(e) = result {
+            self.status = format!("highlight failed: {}", e);
+        }
+        self.ann_cache.clear();
+        self.channels[chan].sel_start = None;
+    }
+
+    /// `n`: open the note bar for the selection.
+    fn open_note_input(&mut self) {
+        let chan = self.focused_channel() as usize;
+        let ch = self.channels[chan];
+        let (lo, hi) = self.selection();
+        self.note_input = Some(NoteInput {
+            editing: None,
+            book: ch.book,
+            chapter: ch.chapter,
+            verse: lo,
+            verse_end: (hi != lo).then_some(hi),
+            text: String::new(),
+            place_cursor: true,
+        });
+        self.channels[chan].sel_start = None;
+    }
+
+    fn toggle_notes_pane(&mut self) {
+        let chan = self.focused_channel();
+        if let Some(id) = self
+            .panes
+            .list
+            .iter()
+            .find(|p| p.is_notes() && p.channel == chan)
+            .map(|p| p.id)
+        {
+            if self.panes.len() > 1 {
+                self.panes.close(id);
+                self.offsets.remove(&id);
+                if self.focus == id {
+                    self.focus = self.panes.list[0].id;
+                }
+            }
+        } else {
+            self.next_id += 1;
+            self.panes.attach_tail(Pane {
+                id: self.next_id,
+                kind: PaneKind::Notes { selected: 0 },
+                channel: chan,
+            });
+            self.focus = self.next_id;
+        }
+    }
+
+    /// dwm spawn: new text pane becomes master, inheriting the focused
+    /// pane's channel and a sensible translation.
     fn do_spawn(&mut self) {
+        let chan = self.focused_channel();
+        let t = self.channel_translation(chan).unwrap_or_default();
         self.next_id += 1;
-        let (t, ch) = self
-            .focused_pane()
-            .map(|p| (p.translation.clone(), p.channel))
-            .unwrap_or_else(|| (self.codes.first().cloned().unwrap_or_default(), 0));
-        self.panes.spawn(self.next_id, t, ch);
+        self.panes.spawn_text(self.next_id, t, chan);
         self.focus = self.next_id;
     }
 
@@ -211,15 +407,87 @@ impl App {
         if self.codes.is_empty() {
             return;
         }
+        let codes = self.codes.clone();
         if let Some(p) = self.panes.find_mut(self.focus) {
-            let i = self
-                .codes
-                .iter()
-                .position(|c| *c == p.translation)
-                .unwrap_or(0);
-            p.translation = self.codes[(i + 1) % self.codes.len()].clone();
+            if let PaneKind::Text { translation } = &mut p.kind {
+                let i = codes.iter().position(|c| c == translation).unwrap_or(0);
+                *translation = codes[(i + 1) % codes.len()].clone();
+            }
         }
     }
+
+    // ----- notes-pane operations -------------------------------------------
+
+    fn notes_pane_selected(&mut self) -> Option<(usize, Annotation)> {
+        let (chan, sel) = match self.focused_pane() {
+            Some(Pane {
+                kind: PaneKind::Notes { selected },
+                channel,
+                ..
+            }) => (*channel, *selected),
+            _ => return None,
+        };
+        let ch = self.channels[chan as usize];
+        let notes = self.chapter_notes(ch.book, ch.chapter);
+        if notes.is_empty() {
+            return None;
+        }
+        let i = sel.min(notes.len() - 1);
+        Some((i, notes[i].clone()))
+    }
+
+    fn notes_pane_move(&mut self, delta: i64) {
+        let chan = self.focused_channel();
+        let ch = self.channels[chan as usize];
+        let len = self.chapter_notes(ch.book, ch.chapter).len();
+        if let Some(p) = self.panes.find_mut(self.focus) {
+            if let PaneKind::Notes { selected } = &mut p.kind {
+                let i = (*selected as i64 + delta).clamp(0, (len as i64 - 1).max(0));
+                *selected = i as usize;
+            }
+        }
+        self.pending_delete = None;
+    }
+
+    fn notes_pane_jump(&mut self) {
+        if let Some((_, n)) = self.notes_pane_selected() {
+            let chan = self.focused_channel() as usize;
+            let ch = &mut self.channels[chan];
+            ch.cursor = n.verse;
+            ch.hl = Some((n.verse, n.verse_end.unwrap_or(n.verse)));
+            ch.scroll_to = Some(n.verse);
+        }
+    }
+
+    fn notes_pane_edit(&mut self) {
+        if let Some((_, n)) = self.notes_pane_selected() {
+            self.note_input = Some(NoteInput {
+                editing: Some(n.id),
+                book: n.book,
+                chapter: n.chapter,
+                verse: n.verse,
+                verse_end: n.verse_end,
+                text: n.body.clone(),
+                place_cursor: true,
+            });
+        }
+    }
+
+    fn notes_pane_delete(&mut self) {
+        if let Some((_, n)) = self.notes_pane_selected() {
+            if self.pending_delete == Some(n.id) {
+                if let Err(e) = self.store.delete_annotation(n.id) {
+                    self.status = format!("delete failed: {}", e);
+                }
+                self.pending_delete = None;
+                self.ann_cache.clear();
+            } else {
+                self.pending_delete = Some(n.id);
+            }
+        }
+    }
+
+    // ----- actions & keys ------------------------------------------------------
 
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
@@ -232,7 +500,9 @@ impl App {
             Action::SetTranslation(code) => {
                 if self.tids.contains_key(&code) {
                     if let Some(p) = self.panes.find_mut(self.focus) {
-                        p.translation = code;
+                        if let PaneKind::Text { translation } = &mut p.kind {
+                            *translation = code;
+                        }
                     }
                 } else {
                     self.status = format!(
@@ -245,6 +515,14 @@ impl App {
             Action::NewPane => self.do_spawn(),
             Action::Zoom => self.panes.zoom(self.focus),
             Action::ClosePane => self.do_close(),
+            Action::NotesPane => self.toggle_notes_pane(),
+            Action::SetHlColor(c) => {
+                if HL_COLORS.contains(&c.as_str()) {
+                    self.toggle_highlight(Some(&c));
+                } else {
+                    self.status = format!("colors: {}", HL_COLORS.join(", "));
+                }
+            }
             Action::ToggleSync => self.sync = !self.sync,
             Action::Help => self.show_help = true,
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -252,7 +530,7 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.palette.open {
+        if self.palette.open || self.note_input.is_some() {
             return;
         }
 
@@ -277,6 +555,8 @@ impl App {
             open_palette = Some("/");
         }
 
+        let focused_is_notes = self.focused_pane().map(|p| p.is_notes()).unwrap_or(false);
+
         ctx.input_mut(|i| {
             // dwm binds: Alt is the Mod key.
             if i.consume_key(Modifiers::ALT, Key::Enter) {
@@ -289,6 +569,9 @@ impl App {
             }
             if i.consume_key(Modifiers::CTRL, Key::W) {
                 self.do_close();
+            }
+            if i.consume_key(Modifiers::CTRL, Key::N) {
+                self.toggle_notes_pane();
             }
 
             if i.consume_key(Modifiers::ALT, Key::J) {
@@ -337,8 +620,9 @@ impl App {
                 }
             }
 
-            // palette
-            if i.consume_key(Modifiers::CTRL, Key::P) || i.consume_key(Modifiers::NONE, Key::G)
+            // palette: Space (dmenu-style) or Ctrl+P; Ctrl+F = search mode
+            if i.consume_key(Modifiers::NONE, Key::Space)
+                || i.consume_key(Modifiers::CTRL, Key::P)
             {
                 open_palette = Some("");
             }
@@ -356,24 +640,74 @@ impl App {
                 self.chapter_nav(1);
             }
 
-            // scrolling (focused pane; positive = down)
-            if i.consume_key(Modifiers::NONE, Key::J)
-                || i.consume_key(Modifiers::NONE, Key::ArrowDown)
-            {
-                self.pending_scroll = Some(ScrollCmd::Lines(64.0));
+            // per-kind keys
+            if focused_is_notes {
+                if i.consume_key(Modifiers::NONE, Key::J)
+                    || i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                {
+                    self.notes_pane_move(1);
+                }
+                if i.consume_key(Modifiers::NONE, Key::K)
+                    || i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                {
+                    self.notes_pane_move(-1);
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    self.notes_pane_jump();
+                }
+                if i.consume_key(Modifiers::NONE, Key::E) {
+                    self.notes_pane_edit();
+                }
+                if i.consume_key(Modifiers::NONE, Key::D) {
+                    self.notes_pane_delete();
+                }
+            } else {
+                // verse cursor
+                if i.consume_key(Modifiers::NONE, Key::J)
+                    || i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                {
+                    self.move_cursor(1);
+                }
+                if i.consume_key(Modifiers::NONE, Key::K)
+                    || i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                {
+                    self.move_cursor(-1);
+                }
+                // g / G: top / bottom of chapter
+                if i.consume_key(Modifiers::SHIFT, Key::G) {
+                    self.cursor_edge(true);
+                }
+                if i.consume_key(Modifiers::NONE, Key::G) {
+                    self.cursor_edge(false);
+                }
+                if i.consume_key(Modifiers::NONE, Key::V) {
+                    let chan = self.focused_channel() as usize;
+                    let ch = &mut self.channels[chan];
+                    ch.sel_start = match ch.sel_start {
+                        Some(_) => None,
+                        None => Some(ch.cursor),
+                    };
+                }
+                if i.consume_key(Modifiers::NONE, Key::M) {
+                    self.toggle_highlight(None);
+                }
+                if i.consume_key(Modifiers::NONE, Key::N) {
+                    self.open_note_input();
+                }
             }
-            if i.consume_key(Modifiers::NONE, Key::K)
-                || i.consume_key(Modifiers::NONE, Key::ArrowUp)
-            {
-                self.pending_scroll = Some(ScrollCmd::Lines(-64.0));
-            }
-            if i.consume_key(Modifiers::NONE, Key::PageDown)
-                || i.consume_key(Modifiers::NONE, Key::Space)
-            {
+
+            // page scrolling (either kind; local to the focused pane)
+            if i.consume_key(Modifiers::NONE, Key::PageDown) {
                 self.pending_scroll = Some(ScrollCmd::Page(1.0));
             }
             if i.consume_key(Modifiers::NONE, Key::PageUp) {
                 self.pending_scroll = Some(ScrollCmd::Page(-1.0));
+            }
+
+            if i.consume_key(Modifiers::NONE, Key::Escape) {
+                let chan = self.focused_channel() as usize;
+                self.channels[chan].sel_start = None;
+                self.pending_delete = None;
             }
 
             if i.consume_key(Modifiers::NONE, Key::F1) {
@@ -386,13 +720,14 @@ impl App {
         }
     }
 
+    // ----- rendering -----------------------------------------------------------
+
     fn render_pane(&mut self, ui: &mut egui::Ui, id: u64, rect: Rect) {
         let focused = id == self.focus;
         let Some(pane) = self.panes.find(id) else { return };
-        let code = pane.translation.clone();
+        let kind = pane.kind.clone();
         let chan = pane.channel;
         let ch = self.channels[chan as usize];
-        let verses = self.verses_for(&code, ch.book, ch.chapter);
 
         let accent = Color32::from_rgb(122, 162, 247);
         let stroke = if focused {
@@ -407,14 +742,19 @@ impl App {
         let mut ui = ui.child_ui(inner, egui::Layout::top_down(Align::Min));
 
         // header
+        let (title, chip) = match &kind {
+            PaneKind::Text { translation } => (
+                format!("{} {}", book_name(ch.book), ch.chapter),
+                format!("{} · {}", translation, chan),
+            ),
+            PaneKind::Notes { .. } => (
+                format!("Notes — {} {}", book_name(ch.book), ch.chapter),
+                format!("notes · {}", chan),
+            ),
+        };
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{} {}", book_name(ch.book), ch.chapter))
-                    .strong()
-                    .size(14.0),
-            );
+            ui.label(RichText::new(title).strong().size(14.0));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let chip = format!("{} · {}", code, chan);
                 let chip = if focused {
                     RichText::new(chip).strong().color(accent)
                 } else {
@@ -425,40 +765,111 @@ impl App {
         });
         ui.add_space(4.0);
 
-        // body
-        let hl = ch.hl;
-        let scroll_to = ch.scroll_to;
-        let follow = self.sync && !focused;
-        let anchor = ch.anchor;
-        let mut new_anchor: Option<u32> = None;
+        match kind {
+            PaneKind::Text { translation } => {
+                self.render_text_body(&mut ui, id, focused, chan, &translation, inner)
+            }
+            PaneKind::Notes { selected } => {
+                self.render_notes_body(&mut ui, id, focused, chan, selected, inner)
+            }
+        }
+    }
 
+    fn scroll_area_for(&mut self, id: u64, inner: Rect) -> egui::ScrollArea {
         let mut area = egui::ScrollArea::vertical()
             .id_source(("pane", id))
             .auto_shrink([false, false]);
-
-        // keyboard scrolling: explicit offsets, independent of mouse hover
-        if focused {
+        if id == self.focus {
             if let Some(cmd) = self.pending_scroll.take() {
                 let cur = self.offsets.get(&id).copied().unwrap_or(0.0);
-                let delta = match cmd {
-                    ScrollCmd::Lines(d) => d,
-                    ScrollCmd::Page(sign) => sign * (inner.height() - 60.0).max(60.0),
-                };
-                area = area.vertical_scroll_offset((cur + delta).max(0.0));
+                let max = self.offsets_max.get(&id).copied().unwrap_or(f32::MAX);
+                let ScrollCmd::Page(sign) = cmd;
+                let delta = sign * (inner.height() - 60.0).max(60.0);
+                area = area.vertical_scroll_offset((cur + delta).clamp(0.0, max));
             }
         }
+        area
+    }
 
-        let out = area.show(&mut ui, |ui| {
+    fn record_scroll(&mut self, id: u64, out: &egui::scroll_area::ScrollAreaOutput<()>) {
+        self.offsets.insert(id, out.state.offset.y);
+        let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        self.offsets_max.insert(id, max);
+    }
+
+    fn render_text_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        focused: bool,
+        chan: u8,
+        code: &str,
+        inner: Rect,
+    ) {
+        let ch = self.channels[chan as usize];
+        let verses = self.verses_for(code, ch.book, ch.chapter);
+        let anns = self.anns_for(ch.book, ch.chapter);
+
+        let accent = Color32::from_rgb(122, 162, 247);
+        let jump_hl = ch.hl;
+        let scroll_to = ch.scroll_to;
+        let cursor = ch.cursor;
+        let (sel_lo, sel_hi) = match ch.sel_start {
+            Some(s) => (s.min(cursor), s.max(cursor)),
+            None => (0, 0),
+        };
+        let sel_active = ch.sel_start.is_some();
+
+        // The selected verse is the sync anchor: when the focused channel's
+        // cursor moves, every pane on that channel (the focused one always;
+        // the others when sync is on) scrolls minimally to keep it visible.
+        let follow_cursor = self.cursor_moved
+            && chan == self.focused_channel()
+            && (focused || self.sync);
+
+        let area = self.scroll_area_for(id, inner);
+        let out = area.show(ui, |ui| {
             if verses.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new("(no text here in this translation)").weak());
             }
 
-            let mut rows: Vec<(u32, egui::Response)> = Vec::with_capacity(verses.len());
             for v in verses.iter() {
-                let highlighted = matches!(hl, Some((a, b)) if v.verse >= a && v.verse <= b);
+                let noted = anns
+                    .iter()
+                    .any(|a| a.kind == "note" && a.covers(v.verse));
+                let user_hl = anns
+                    .iter()
+                    .filter(|a| a.kind == "highlight" && a.covers(v.verse))
+                    .last()
+                    .map(|a| hl_fill(a.color.as_deref().unwrap_or("yellow")));
+                let jump_hit =
+                    matches!(jump_hl, Some((a, b)) if v.verse >= a && v.verse <= b);
+                let selected = focused && sel_active && v.verse >= sel_lo && v.verse <= sel_hi;
+
+                let fill = if selected {
+                    Some(Color32::from_rgb(40, 52, 76))
+                } else if let Some(c) = user_hl {
+                    Some(c)
+                } else if jump_hit {
+                    Some(Color32::from_rgb(52, 48, 30))
+                } else {
+                    None
+                };
 
                 let mut job = LayoutJob::default();
+                if noted {
+                    job.append(
+                        "● ",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(9.0),
+                            color: Color32::from_rgb(230, 170, 100),
+                            valign: Align::TOP,
+                            ..Default::default()
+                        },
+                    );
+                }
                 job.append(
                     &format!("{} ", v.verse),
                     0.0,
@@ -479,47 +890,183 @@ impl App {
                     },
                 );
 
-                let resp = if highlighted {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(58, 52, 26))
-                        .rounding(3.0)
-                        .inner_margin(3.0)
-                        .show(ui, |ui| ui.add(Label::new(job).wrap(true)))
-                        .inner
-                } else {
-                    ui.add(Label::new(job).wrap(true))
+                let resp = match fill {
+                    Some(c) => {
+                        egui::Frame::none()
+                            .fill(c)
+                            .rounding(3.0)
+                            .inner_margin(3.0)
+                            .show(ui, |ui| ui.add(Label::new(job).wrap(true)))
+                            .inner
+                    }
+                    None => ui.add(Label::new(job).wrap(true)),
                 };
+
+                if v.verse == cursor {
+                    // verse cursor: accent bar in the left margin of the
+                    // focused pane
+                    if focused {
+                        let r = resp.rect;
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                egui::pos2(r.left() - 7.0, r.top()),
+                                egui::vec2(3.0, r.height()),
+                            ),
+                            1.0,
+                            accent,
+                        );
+                    }
+                    if follow_cursor {
+                        resp.scroll_to_me(None); // minimal scroll, clamped
+                    }
+                }
 
                 if scroll_to == Some(v.verse) {
                     resp.scroll_to_me(Some(Align::TOP));
                 }
-                rows.push((v.verse, resp));
                 ui.add_space(3.0);
             }
+        });
+        self.record_scroll(id, &out);
+    }
 
-            // top visible verse (sync target within the channel)
-            let top_y = ui.clip_rect().top() + 4.0;
-            let top = rows
-                .iter()
-                .find(|(_, r)| r.rect.bottom() > top_y)
-                .map(|(v, _)| *v);
+    fn render_notes_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        focused: bool,
+        chan: u8,
+        selected: usize,
+        inner: Rect,
+    ) {
+        let ch = self.channels[chan as usize];
+        let notes = self.chapter_notes(ch.book, ch.chapter);
+        let pending = self.pending_delete;
 
-            if focused {
-                new_anchor = top;
-            } else if follow && scroll_to.is_none() {
-                if let (Some(a), Some(t)) = (anchor, top) {
-                    if a != t {
-                        if let Some((_, r)) = rows.iter().find(|(v, _)| *v == a) {
-                            r.scroll_to_me(Some(Align::TOP));
-                        }
-                    }
+        // clamp stored selection
+        if !notes.is_empty() && selected >= notes.len() {
+            if let Some(p) = self.panes.find_mut(id) {
+                if let PaneKind::Notes { selected } = &mut p.kind {
+                    *selected = notes.len() - 1;
                 }
             }
-        });
-        self.offsets.insert(id, out.state.offset.y);
+        }
+        let selected = selected.min(notes.len().saturating_sub(1));
 
-        if focused {
-            self.channels[chan as usize].anchor = new_anchor;
+        let mut clicked: Option<usize> = None;
+        let area = self.scroll_area_for(id, inner);
+        let out = area.show(ui, |ui| {
+            if notes.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("no notes in this chapter — press n on a verse")
+                        .weak(),
+                );
+                return;
+            }
+            for (i, n) in notes.iter().enumerate() {
+                let hi = n.verse_end.unwrap_or(n.verse);
+                let span = if hi != n.verse {
+                    format!("{}:{}-{}", n.chapter, n.verse, hi)
+                } else {
+                    format!("{}:{}", n.chapter, n.verse)
+                };
+                let mut body = n.body.replace('\n', " ");
+                if body.chars().count() > 90 {
+                    body = body.chars().take(90).collect::<String>() + "…";
+                }
+                let mut label = format!("{}  {}", span, body);
+                if pending == Some(n.id) {
+                    label += "   (d again to delete)";
+                }
+                let is_sel = focused && i == selected;
+                let text = if pending == Some(n.id) {
+                    RichText::new(label).color(Color32::from_rgb(230, 120, 110))
+                } else {
+                    RichText::new(label)
+                };
+                if ui.selectable_label(is_sel, text).clicked() {
+                    clicked = Some(i);
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Enter jump · e edit · d delete · j/k move")
+                    .weak()
+                    .small(),
+            );
+        });
+        self.record_scroll(id, &out);
+
+        if let Some(i) = clicked {
+            if let Some(p) = self.panes.find_mut(id) {
+                if let PaneKind::Notes { selected } = &mut p.kind {
+                    *selected = i;
+                }
+            }
+        }
+    }
+
+    /// The note-entry bar (top panel).
+    fn show_note_input(&mut self, ctx: &egui::Context) {
+        let Some(ni) = &mut self.note_input else { return };
+        let mut save = false;
+        let cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+
+        egui::TopBottomPanel::top("note_input").show(ctx, |ui| {
+            ui.add_space(2.0);
+            let hi = ni.verse_end.unwrap_or(ni.verse);
+            let span = if hi != ni.verse {
+                format!("{}:{}-{}", ni.chapter, ni.verse, hi)
+            } else {
+                format!("{}:{}", ni.chapter, ni.verse)
+            };
+            let what = if ni.editing.is_some() { "Edit note" } else { "Note" };
+            ui.label(
+                RichText::new(format!("{} @ {} {}", what, book_name(ni.book), span)).strong(),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut ni.text)
+                    .hint_text("note text — Enter saves, Esc cancels")
+                    .desired_width(f32::INFINITY)
+                    .lock_focus(true),
+            );
+            resp.request_focus();
+
+            // When the bar opens, place the text cursor at the end (egui
+            // otherwise reuses the cursor position from the previous edit).
+            if ni.place_cursor {
+                let end = CCursor::new(ni.text.chars().count());
+                let mut state =
+                    TextEditState::load(ui.ctx(), resp.id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(end)));
+                state.store(ui.ctx(), resp.id);
+                ni.place_cursor = false;
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                save = true;
+            }
+            ui.add_space(2.0);
+        });
+
+        if save {
+            let ni = self.note_input.take().unwrap();
+            let result = match ni.editing {
+                Some(id) => self.store.update_note(id, ni.text.trim()),
+                None => self
+                    .store
+                    .add_note_at(ni.book, ni.chapter, ni.verse, ni.verse_end, ni.text.trim())
+                    .map(|_| ()),
+            };
+            if let Err(e) = result {
+                self.status = format!("note failed: {}", e);
+            }
+            self.ann_cache.clear();
+        } else if cancel {
+            self.note_input = None;
         }
     }
 }
@@ -528,10 +1075,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_keys(ctx);
 
-        // Palette first: it is a top panel (dmenu-style bar), and its
-        // actions must land before the panes render so scroll-to-verse
+        // Top bars first (they are panels): note input, or the palette.
+        // Their actions must land before the panes render so scroll-to-verse
         // applies to every pane in the channel this same frame.
-        if self.palette.open {
+        if self.note_input.is_some() {
+            self.show_note_input(ctx);
+        } else if self.palette.open {
             if let Some(action) = self.palette.show(ctx, &self.store) {
                 self.status.clear();
                 self.apply(action, ctx);
@@ -542,16 +1091,23 @@ impl eframe::App for App {
         let fc = self.channels[fch as usize];
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let t = self
+                    .focused_translation()
+                    .unwrap_or_else(|| "notes".to_string());
                 ui.label(
                     RichText::new(format!(
-                        "{} {} · {} · ch{}",
+                        "{} {}:{} · {} · ch{}",
                         book_name(fc.book),
                         fc.chapter,
-                        self.focused_translation(),
+                        fc.cursor,
+                        t,
                         fch
                     ))
                     .strong(),
                 );
+                if fc.sel_start.is_some() {
+                    ui.label(RichText::new("· VISUAL").color(Color32::from_rgb(230, 170, 100)));
+                }
                 ui.label(RichText::new(if self.sync { "· sync" } else { "· nosync" }).weak());
                 if !self.status.is_empty() {
                     ui.label(
@@ -560,7 +1116,7 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("g palette · Ctrl+Enter new pane · Alt+j/k focus · F1 help")
+                        RichText::new("Space palette · v select · m highlight · n note · F1 help")
                             .weak()
                             .small(),
                     );
@@ -610,25 +1166,27 @@ impl eframe::App for App {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.monospace(
-                        "g / Ctrl+P / :  command palette (references, /search, :commands)\n\
+                        "Space / Ctrl+P / :  command palette (references, /search, :commands)\n\
                          / or Ctrl+F    palette in search mode\n\
+                         j / k          move verse cursor (synced panes follow it)\n\
+                         g / G          cursor to top / bottom of chapter\n\
+                         v              visual mode: extend selection with j/k, Esc cancels\n\
+                         m              toggle highlight on cursor/selection\n\
+                         n              note on cursor/selection (Enter saves)\n\
+                         :hl green      recolor/create highlight (yellow green blue red purple)\n\
+                         Ctrl+N / :notes  toggle the notes pane for this channel\n\
+                         in notes pane: j/k move · Enter jump · e edit · d d delete\n\
                          Ctrl+Enter     new pane in the focused pane's channel  [also Alt+Shift+Enter]\n\
                          Alt+Enter      zoom: swap focused pane into master\n\
                          Ctrl+W         close pane\n\
                          Alt+j / k      focus next / previous pane\n\
                          Alt+h / l      shrink / grow master area\n\
                          Alt+i / d      more / fewer master panes\n\
-                         Alt+1..9, 0    set focused pane's channel\n\
+                         Alt+1..9, 0    set focused pane's channel (keeps its passage)\n\
                          Ctrl+T         cycle focused pane's translation\n\
                          Ctrl+H / L     previous / next chapter\n\
-                         j k, arrows    scroll · Space/PgUp/PgDn page\n\
-                         :sync          toggle linked scrolling\n\
-                         :t KJV         set focused pane's translation\n\
-                         :q             quit\n\
-                         \n\
-                         Panes on the same channel show the same passage and\n\
-                         scroll together; other channels are independent. A\n\
-                         pane moved to an unused channel keeps its passage.",
+                         PgUp / PgDn    page scroll (local to the pane)\n\
+                         :sync · :t KJV · :q",
                     );
                 });
             self.show_help = open;
@@ -637,6 +1195,7 @@ impl eframe::App for App {
         for ch in self.channels.iter_mut() {
             ch.scroll_to = None;
         }
+        self.cursor_moved = false;
     }
 }
 

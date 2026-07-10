@@ -5,16 +5,39 @@
 //! the rest stack evenly in the right column. If there are no stack panes,
 //! masters take the full width. New panes attach at the head (become
 //! master), like dwm's spawn; `zoom` swaps the focused pane to the head.
+//!
+//! A pane is either scripture text in one translation, or the notes list
+//! for its channel's current chapter.
 
 use eframe::egui::{vec2, Rect};
 
 #[derive(Clone)]
+pub enum PaneKind {
+    Text { translation: String },
+    /// notes list; `selected` is the cursor within the list
+    Notes { selected: usize },
+}
+
+#[derive(Clone)]
 pub struct Pane {
     pub id: u64,
-    pub translation: String,
+    pub kind: PaneKind,
     /// dwm-tag-like group: panes on the same channel show the same passage
     /// and scroll together (0-9)
     pub channel: u8,
+}
+
+impl Pane {
+    pub fn translation(&self) -> Option<&str> {
+        match &self.kind {
+            PaneKind::Text { translation } => Some(translation),
+            PaneKind::Notes { .. } => None,
+        }
+    }
+
+    pub fn is_notes(&self) -> bool {
+        matches!(self.kind, PaneKind::Notes { .. })
+    }
 }
 
 pub struct Panes {
@@ -26,7 +49,11 @@ pub struct Panes {
 impl Panes {
     pub fn new(id: u64, translation: String) -> Self {
         Panes {
-            list: vec![Pane { id, translation, channel: 0 }],
+            list: vec![Pane {
+                id,
+                kind: PaneKind::Text { translation },
+                channel: 0,
+            }],
             nmaster: 1,
             mfact: 0.55,
         }
@@ -44,9 +71,22 @@ impl Panes {
         self.list.iter_mut().find(|p| p.id == id)
     }
 
-    /// dwm spawn: new pane attaches at the head (becomes master).
-    pub fn spawn(&mut self, id: u64, translation: String, channel: u8) {
-        self.list.insert(0, Pane { id, translation, channel });
+    /// dwm spawn: new text pane attaches at the head (becomes master).
+    pub fn spawn_text(&mut self, id: u64, translation: String, channel: u8) {
+        self.list.insert(
+            0,
+            Pane {
+                id,
+                kind: PaneKind::Text { translation },
+                channel,
+            },
+        );
+    }
+
+    /// Attach a pane at the tail (bottom of the stack) — used for the notes
+    /// pane so it doesn't displace the reading master.
+    pub fn attach_tail(&mut self, pane: Pane) {
+        self.list.push(pane);
     }
 
     pub fn close(&mut self, id: u64) {

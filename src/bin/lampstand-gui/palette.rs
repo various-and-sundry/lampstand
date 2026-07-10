@@ -6,7 +6,8 @@
 //! * bare text  -> reference jump ("jn3.16", "rom 8:28-30"), with live
 //!   parse preview;
 //! * `/query`   -> incremental full-text search, arrow keys to pick a hit;
-//! * `:command` -> `:new` `:zoom` `:close` `:t KJV` `:sync` `:help` `:q`.
+//! * `:command` -> `:new` `:zoom` `:close` `:notes` `:hl COLOR` `:t KJV`
+//!   `:sync` `:help` `:q`.
 
 use eframe::egui::{self, Color32, Key, RichText, TextEdit};
 use lampstand::refparse;
@@ -23,6 +24,8 @@ pub enum Action {
     NewPane,
     Zoom,
     ClosePane,
+    NotesPane,
+    SetHlColor(String),
     ToggleSync,
     Help,
     Quit,
@@ -220,7 +223,7 @@ impl Palette {
         action: &mut Option<Action>,
     ) {
         ui.label(
-            RichText::new("new · zoom · close · t CODE · sync · help · q")
+            RichText::new("new · zoom · close · notes · hl COLOR · t CODE · sync · help · q")
                 .weak()
                 .small(),
         );
@@ -232,9 +235,14 @@ impl Palette {
             "new" | "split" | "sp" => *action = Some(Action::NewPane),
             "zoom" => *action = Some(Action::Zoom),
             "close" => *action = Some(Action::ClosePane),
+            "notes" => *action = Some(Action::NotesPane),
             "sync" => *action = Some(Action::ToggleSync),
             "help" => *action = Some(Action::Help),
             "q" | "quit" => *action = Some(Action::Quit),
+            "hl" | "highlight" => match it.next() {
+                Some(color) => *action = Some(Action::SetHlColor(color.to_lowercase())),
+                None => self.msg = Some("usage: :hl yellow|green|blue|red|purple".to_string()),
+            },
             "t" | "translation" => match it.next() {
                 Some(code) => *action = Some(Action::SetTranslation(code.to_uppercase())),
                 None => self.msg = Some("usage: :t CODE  (see :help)".to_string()),
