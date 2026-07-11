@@ -1,4 +1,7 @@
 target/
-data/*.xml
-data/*.json
 Cargo.lock
+data/*
+!data/fetch.sh
+*.db
+*.db-wal
+*.db-shm

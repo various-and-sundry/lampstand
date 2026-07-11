@@ -37,9 +37,19 @@ enum Cmd {
         /// License note stored with the translation
         #[arg(long)]
         license: Option<String>,
-        /// Path to the source file
-        path: PathBuf,
+        /// Path(s) to the source file(s)
+        #[arg(num_args = 1..)]
+        paths: Vec<PathBuf>,
     },
+
+    /// Import a Strong's lexicon (STEPBible TBESG/TBESH files)
+    IngestLexicon {
+        #[arg(num_args = 1..)]
+        paths: Vec<PathBuf>,
+    },
+
+    /// Look up a Strong's code, e.g. `lampstand lex G26` or `lex H7225`
+    Lex { code: String },
 
     /// Print a passage, e.g. `lampstand get "jn 3:16" -t WEB -t KJV`
     Get {
@@ -91,6 +101,25 @@ enum NoteCmd {
     },
 }
 
+/// "g26" -> "G0026", "H7225g" -> "H7225G"
+fn normalize_strongs(code: &str) -> String {
+    let code = code.trim();
+    let mut it = code.chars();
+    let Some(letter) = it.next() else { return code.to_string() };
+    let rest: String = it.collect();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let suffix: String = rest.chars().skip_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return code.to_uppercase();
+    }
+    format!(
+        "{}{:0>4}{}",
+        letter.to_ascii_uppercase(),
+        digits,
+        suffix.to_uppercase()
+    )
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let db = cli.db.unwrap_or_else(Store::default_path);
@@ -102,11 +131,43 @@ fn main() -> Result<()> {
             code,
             name,
             license,
-            path,
+            paths,
         } => {
-            let n = ingest::run(&mut store, format, &path, &code, &name, license.as_deref())
-                .with_context(|| format!("ingesting {}", path.display()))?;
-            eprintln!("{}: {} verses ingested into {}", code, n, db.display());
+            let (nv, nt) =
+                ingest::run(&mut store, format, &paths, &code, &name, license.as_deref())
+                    .with_context(|| format!("ingesting {:?}", paths))?;
+            if nt > 0 {
+                eprintln!(
+                    "{}: {} verses, {} tagged words ingested into {}",
+                    code, nv, nt, db.display()
+                );
+            } else {
+                eprintln!("{}: {} verses ingested into {}", code, nv, db.display());
+            }
+        }
+
+        Cmd::IngestLexicon { paths } => {
+            let n = ingest::run_lexicon(&store, &paths)?;
+            eprintln!("{} lexicon entries ingested ({} total in db)", n, store.lexicon_count()?);
+        }
+
+        Cmd::Lex { code } => {
+            let norm = normalize_strongs(&code);
+            match store.lexicon_lookup(&norm)? {
+                Some(e) => {
+                    println!("{}  {}  ({})", e.strongs, e.lemma, e.translit);
+                    if !e.pos.is_empty() {
+                        println!("{}", e.pos);
+                    }
+                    if !e.gloss.is_empty() {
+                        println!("gloss: {}", e.gloss);
+                    }
+                    if !e.definition.is_empty() {
+                        println!("\n{}", e.definition);
+                    }
+                }
+                None => eprintln!("no lexicon entry for '{}' — run `lampstand ingest-lexicon` (see README)", norm),
+            }
         }
 
         Cmd::Get {

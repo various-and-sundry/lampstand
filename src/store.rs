@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS annotations (
 CREATE INDEX IF NOT EXISTS idx_annotations_ref
     ON annotations (book, chapter, verse);
 
+CREATE TABLE IF NOT EXISTS lexicon (
+    strongs    TEXT PRIMARY KEY,   -- extended Strong's code, e.g. G2424G
+    lemma      TEXT,
+    translit   TEXT,
+    pos        TEXT,
+    gloss      TEXT,
+    definition TEXT
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS verses_fts USING fts5(
     text,
     content = 'verses',
@@ -145,6 +154,28 @@ pub struct Note {
 }
 
 #[derive(Debug, Clone)]
+pub struct Token {
+    pub verse: u32,
+    pub position: u32,
+    pub surface: String,
+    pub strongs: Option<String>, // space-separated extended codes, e.g. "H9003 H7225G"
+    pub lemma: Option<String>,
+    pub morph: Option<String>,
+    pub translit: Option<String>,
+    pub gloss: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LexEntry {
+    pub strongs: String,
+    pub lemma: String,
+    pub translit: String,
+    pub pos: String,
+    pub gloss: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Annotation {
     pub id: i64,
     pub kind: String, // 'note' | 'highlight'
@@ -180,6 +211,13 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
+        // additive migrations for databases created before phase 4
+        for ddl in [
+            "ALTER TABLE tokens ADD COLUMN translit TEXT",
+            "ALTER TABLE tokens ADD COLUMN gloss TEXT",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
         {
             let mut stmt = conn.prepare(
                 "INSERT OR IGNORE INTO books (ord, usfm, name, testament) VALUES (?1, ?2, ?3, ?4)",
@@ -511,6 +549,101 @@ impl Store {
         self.conn
             .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
         Ok(())
+    }
+}
+
+impl Store {
+    // ----- tokens & lexicon (phase 4) ----------------------------------------
+
+    pub fn chapter_tokens(&self, translation_id: i64, book: u32, chapter: u32) -> Result<Vec<Token>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT verse, position, surface, strongs, lemma, morph, translit, gloss
+             FROM tokens
+             WHERE translation_id = ?1 AND book = ?2 AND chapter = ?3
+             ORDER BY verse, position",
+        )?;
+        let rows = stmt
+            .query_map(params![translation_id, book, chapter], |r| {
+                Ok(Token {
+                    verse: r.get(0)?,
+                    position: r.get(1)?,
+                    surface: r.get(2)?,
+                    strongs: r.get(3)?,
+                    lemma: r.get(4)?,
+                    morph: r.get(5)?,
+                    translit: r.get(6)?,
+                    gloss: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn has_tokens(&self, translation_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tokens WHERE translation_id = ?1)",
+            params![translation_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn lexicon_upsert(&self, e: &LexEntry) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO lexicon (strongs, lemma, translit, pos, gloss, definition)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![e.strongs, e.lemma, e.translit, e.pos, e.gloss, e.definition],
+        )?;
+        Ok(())
+    }
+
+    /// Look up an (extended) Strong's code: exact, then the bare number,
+    /// then any suffixed entry sharing the bare number.
+    pub fn lexicon_lookup(&self, code: &str) -> Result<Option<LexEntry>> {
+        let map = |r: &rusqlite::Row<'_>| {
+            Ok(LexEntry {
+                strongs: r.get(0)?,
+                lemma: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                translit: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                pos: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                gloss: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                definition: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            })
+        };
+        let sel = "SELECT strongs, lemma, translit, pos, gloss, definition FROM lexicon";
+        let exact = self
+            .conn
+            .query_row(&format!("{sel} WHERE strongs = ?1"), params![code], map);
+        if let Ok(e) = exact {
+            return Ok(Some(e));
+        }
+        // base = leading letter + digits (strip any homonym suffix)
+        let base: String = {
+            let mut it = code.chars();
+            let mut b = String::new();
+            if let Some(l) = it.next() {
+                b.push(l);
+            }
+            b.extend(it.take_while(|c| c.is_ascii_digit()));
+            b
+        };
+        let exact_base = self
+            .conn
+            .query_row(&format!("{sel} WHERE strongs = ?1"), params![base], map);
+        if let Ok(e) = exact_base {
+            return Ok(Some(e));
+        }
+        let like = self.conn.query_row(
+            &format!("{sel} WHERE strongs LIKE ?1 ORDER BY strongs LIMIT 1"),
+            params![format!("{}%", base)],
+            map,
+        );
+        Ok(like.ok())
+    }
+
+    pub fn lexicon_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM lexicon", [], |r| r.get(0))?)
     }
 }
 

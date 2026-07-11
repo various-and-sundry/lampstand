@@ -5,6 +5,7 @@
 //! `v` starts a visual selection, `m` toggles a highlight, `n` writes a
 //! note (top bar). Notes live in a notes pane (Ctrl+N / :notes).
 
+mod morph;
 mod palette;
 mod panes;
 
@@ -21,7 +22,7 @@ use eframe::egui::{
 
 use lampstand::books;
 use lampstand::refparse::Reference;
-use lampstand::store::{book_name, Annotation, Store, VerseRow};
+use lampstand::store::{book_name, Annotation, LexEntry, Store, Token, VerseRow};
 
 use palette::{Action, Palette};
 use panes::{Pane, PaneKind, Panes};
@@ -94,6 +95,11 @@ struct NoteInput {
     place_cursor: bool,
 }
 
+struct LexPopup {
+    code: String,
+    entry: Option<LexEntry>,
+}
+
 struct App {
     store: Store,
     tids: HashMap<String, i64>,
@@ -109,6 +115,12 @@ struct App {
     cache: HashMap<(String, u32, u32), Rc<Vec<VerseRow>>>,
     /// chapter annotations, keyed (book, chapter); cleared on any edit
     ann_cache: HashMap<(u32, u32), Rc<Vec<Annotation>>>,
+    /// word tokens for tagged texts, keyed (translation, book, chapter)
+    tok_cache: HashMap<(String, u32, u32), Rc<Vec<Token>>>,
+    /// Strong's codes under the mouse (last frame / being built this frame)
+    hover_strongs: Option<String>,
+    hover_next: Option<String>,
+    lex_popup: Option<LexPopup>,
     /// scroll offset per pane id (explicit, so keyboard scrolling does not
     /// depend on egui's hover-based scroll routing)
     offsets: HashMap<u64, f32>,
@@ -129,7 +141,8 @@ struct App {
 }
 
 impl App {
-    fn new(_cc: &eframe::CreationContext<'_>, db: PathBuf) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, db: PathBuf) -> Self {
+        install_fonts(&cc.egui_ctx);
         let store = match Store::open(&db) {
             Ok(s) => s,
             Err(e) => {
@@ -159,6 +172,10 @@ impl App {
             },
             cache: HashMap::new(),
             ann_cache: HashMap::new(),
+            tok_cache: HashMap::new(),
+            hover_strongs: None,
+            hover_next: None,
+            lex_popup: None,
             offsets: HashMap::new(),
             offsets_max: HashMap::new(),
             palette: Palette::default(),
@@ -246,6 +263,27 @@ impl App {
             self.cache.insert(key.clone(), Rc::new(rows));
         }
         self.cache.get(&key).unwrap().clone()
+    }
+
+    fn tokens_for(&mut self, code: &str, book: u32, chapter: u32) -> Rc<Vec<Token>> {
+        let key = (code.to_string(), book, chapter);
+        if !self.tok_cache.contains_key(&key) {
+            let rows = self
+                .tids
+                .get(code)
+                .and_then(|tid| self.store.chapter_tokens(*tid, book, chapter).ok())
+                .unwrap_or_default();
+            self.tok_cache.insert(key.clone(), Rc::new(rows));
+        }
+        self.tok_cache.get(&key).unwrap().clone()
+    }
+
+    fn open_lexicon(&mut self, code: &str) {
+        let entry = self.store.lexicon_lookup(code).ok().flatten();
+        self.lex_popup = Some(LexPopup {
+            code: code.to_string(),
+            entry,
+        });
     }
 
     fn anns_for(&mut self, book: u32, chapter: u32) -> Rc<Vec<Annotation>> {
@@ -705,9 +743,13 @@ impl App {
             }
 
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                let chan = self.focused_channel() as usize;
-                self.channels[chan].sel_start = None;
-                self.pending_delete = None;
+                if self.lex_popup.is_some() {
+                    self.lex_popup = None;
+                } else {
+                    let chan = self.focused_channel() as usize;
+                    self.channels[chan].sel_start = None;
+                    self.pending_delete = None;
+                }
             }
 
             if i.consume_key(Modifiers::NONE, Key::F1) {
@@ -827,6 +869,12 @@ impl App {
             && chan == self.focused_channel()
             && (focused || self.sync);
 
+        let tokens = self.tokens_for(code, ch.book, ch.chapter);
+        let rtl = tokens.first().map(|t| is_hebrew(&t.surface)).unwrap_or(false);
+        let hover_now = self.hover_strongs.clone();
+        let mut hover_capture: Option<String> = None;
+        let mut clicked_code: Option<String> = None;
+
         let area = self.scroll_area_for(id, inner);
         let out = area.show(ui, |ui| {
             if verses.is_empty() {
@@ -834,7 +882,17 @@ impl App {
                 ui.label(RichText::new("(no text here in this translation)").weak());
             }
 
+            let mut ti = 0usize;
             for v in verses.iter() {
+                while ti < tokens.len() && tokens[ti].verse < v.verse {
+                    ti += 1;
+                }
+                let start = ti;
+                while ti < tokens.len() && tokens[ti].verse == v.verse {
+                    ti += 1;
+                }
+                let toks = &tokens[start..ti];
+
                 let noted = anns
                     .iter()
                     .any(|a| a.kind == "note" && a.covers(v.verse));
@@ -856,6 +914,127 @@ impl App {
                 } else {
                     None
                 };
+
+                if !toks.is_empty() {
+                    // word-by-word rendering (tagged original-language text)
+                    let frame = egui::Frame::none()
+                        .fill(fill.unwrap_or(Color32::TRANSPARENT))
+                        .rounding(3.0)
+                        .inner_margin(3.0);
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                            let mut words = |ui: &mut egui::Ui| {
+                                ui.add(Label::new(
+                                    RichText::new(format!("{}", v.verse))
+                                        .size(10.5)
+                                        .color(Color32::from_gray(120)),
+                                ));
+                                if noted {
+                                    ui.add(Label::new(
+                                        RichText::new("●")
+                                            .size(9.0)
+                                            .color(Color32::from_rgb(230, 170, 100)),
+                                    ));
+                                }
+                                for t in toks {
+                                    let disp = if rtl {
+                                        heb_display(&t.surface)
+                                    } else {
+                                        t.surface.clone()
+                                    };
+                                    // `.wrap(false)` is essential: in a
+                                    // wrapping left-to-right layout, a wrapping
+                                    // Label reports a response rect that starts
+                                    // at the pane's left edge and spans the line
+                                    // (egui label.rs), so painting it would fill
+                                    // far beyond the word. Disabling wrap makes
+                                    // the rect the exact glyph box; single words
+                                    // never need to wrap internally anyway, and
+                                    // the layout still wraps between words.
+                                    let r = ui.add(
+                                        Label::new(
+                                            RichText::new(disp)
+                                                .size(17.5)
+                                                .color(Color32::from_gray(228)),
+                                        )
+                                        .wrap(false)
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if shares(&t.strongs, &hover_now) {
+                                        ui.painter().rect_filled(
+                                            r.rect.expand2(egui::vec2(2.0, 1.0)),
+                                            3.0,
+                                            Color32::from_rgba_unmultiplied(
+                                                122, 162, 247, 42,
+                                            ),
+                                        );
+                                    }
+                                    if r.hovered() {
+                                        hover_capture = t.strongs.clone();
+                                    }
+                                    r.clone().on_hover_ui(|ui| {
+                                        ui.set_max_width(320.0);
+                                        if let Some(g) = &t.gloss {
+                                            ui.label(RichText::new(g).strong());
+                                        }
+                                        if let Some(tr) = &t.translit {
+                                            ui.label(RichText::new(tr).italics().weak());
+                                        }
+                                        if let Some(m) = &t.morph {
+                                            ui.label(morph::human(m));
+                                        }
+                                        if let Some(s) = &t.strongs {
+                                            ui.label(
+                                                RichText::new(format!("{} · click for lexicon", s))
+                                                    .weak()
+                                                    .small(),
+                                            );
+                                        }
+                                    });
+                                    if r.clicked() {
+                                        clicked_code = t
+                                            .strongs
+                                            .as_ref()
+                                            .and_then(|s| s.split_whitespace().next())
+                                            .map(String::from);
+                                    }
+                                }
+                            };
+                            if rtl {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(Align::TOP)
+                                        .with_main_wrap(true),
+                                    |ui| words(ui),
+                                );
+                            } else {
+                                ui.horizontal_wrapped(|ui| words(ui));
+                            }
+                        })
+                        .response;
+
+                    if v.verse == cursor {
+                        if focused {
+                            let r = resp.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    egui::pos2(r.left() - 7.0, r.top()),
+                                    egui::vec2(3.0, r.height()),
+                                ),
+                                1.0,
+                                accent,
+                            );
+                        }
+                        if follow_cursor {
+                            resp.scroll_to_me(None);
+                        }
+                    }
+                    if scroll_to == Some(v.verse) {
+                        resp.scroll_to_me(Some(Align::TOP));
+                    }
+                    ui.add_space(3.0);
+                    continue;
+                }
 
                 let mut job = LayoutJob::default();
                 if noted {
@@ -928,6 +1107,12 @@ impl App {
             }
         });
         self.record_scroll(id, &out);
+        if hover_capture.is_some() {
+            self.hover_next = hover_capture;
+        }
+        if let Some(c) = clicked_code {
+            self.open_lexicon(&c);
+        }
     }
 
     fn render_notes_body(
@@ -1186,17 +1371,139 @@ impl eframe::App for App {
                          Ctrl+T         cycle focused pane's translation\n\
                          Ctrl+H / L     previous / next chapter\n\
                          PgUp / PgDn    page scroll (local to the pane)\n\
+                         :t GRC / :t HEB  Greek / Hebrew pane (hover a word to link,\n\
+                                          click for the lexicon, Esc closes it)\n\
                          :sync · :t KJV · :q",
                     );
                 });
             self.show_help = open;
         }
 
+        if let Some(p) = &self.lex_popup {
+            let title = p
+                .entry
+                .as_ref()
+                .map(|e| e.lemma.clone())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| p.code.clone());
+            let mut open = true;
+            egui::Window::new(RichText::new(title).size(19.0))
+                .id(egui::Id::new("lexicon_popup"))
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(430.0)
+                .show(ctx, |ui| match &p.entry {
+                    Some(e) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&e.strongs).monospace().weak());
+                            if !e.translit.is_empty() {
+                                ui.label(RichText::new(&e.translit).italics());
+                            }
+                            if !e.pos.is_empty() {
+                                ui.label(RichText::new(&e.pos).monospace().weak().small());
+                            }
+                        });
+                        if !e.gloss.is_empty() {
+                            ui.label(RichText::new(&e.gloss).strong());
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(330.0)
+                            .show(ui, |ui| {
+                                ui.label(&e.definition);
+                            });
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Esc closes").weak().small());
+                    }
+                    None => {
+                        ui.label(format!(
+                            "no lexicon entry for {} — run `lampstand ingest-lexicon` (see README)",
+                            p.code
+                        ));
+                    }
+                });
+            if !open {
+                self.lex_popup = None;
+            }
+        }
+
         for ch in self.channels.iter_mut() {
             ch.scroll_to = None;
         }
         self.cursor_moved = false;
+        self.hover_strongs = self.hover_next.take();
     }
+}
+
+/// Load user fonts (Greek/Hebrew coverage) from ./data/fonts and
+/// $XDG_DATA_HOME/lampstand/fonts, appended as fallbacks after egui's
+/// defaults so the base look is unchanged.
+fn install_fonts(ctx: &egui::Context) {
+    use eframe::egui::{FontData, FontDefinitions, FontFamily};
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from("data/fonts")];
+    if let Some(parent) = Store::default_path().parent() {
+        dirs.push(parent.join("fonts"));
+    }
+    let mut fonts = FontDefinitions::default();
+    let mut added: Vec<String> = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ok_ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("ttf") || x.eq_ignore_ascii_case("otf"))
+                .unwrap_or(false);
+            let Some(name) = p.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+                continue;
+            };
+            if !ok_ext || added.contains(&name) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&p) {
+                fonts
+                    .font_data
+                    .insert(name.clone(), FontData::from_owned(bytes));
+                added.push(name);
+            }
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = fonts.families.entry(fam).or_default();
+        for n in &added {
+            list.push(n.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn is_hebrew(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c))
+}
+
+/// Hebrew for display: strip pointing/cantillation (egui has no complex
+/// text shaping, so marks render badly) and reverse the remaining letters
+/// (egui has no bidi; inside a right-to-left layout this yields correct
+/// visual order). Maqaf (־) is kept.
+fn heb_display(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            let u = *c as u32;
+            !(0x0591..=0x05C7).contains(&u) || u == 0x05BE
+        })
+        .rev()
+        .collect()
+}
+
+/// Do two space-separated Strong's lists share a code?
+fn shares(a: &Option<String>, b: &Option<String>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    a.split_whitespace()
+        .any(|x| b.split_whitespace().any(|y| x == y))
 }
 
 fn main() -> Result<(), eframe::Error> {

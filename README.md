@@ -1,21 +1,32 @@
 # Lampstand
 
 A keyboard-driven Bible study tool for Linux, built for people who live in a
-tiling window manager. Phases 1–3 of 6 are done: the data core + CLI, a GUI
+tiling window manager. Phases 1–4 of 6 are done: the data core + CLI, a GUI
 shell with dwm-style tiling panes, channels, and a dmenu-style command
-palette, and verse-anchored notes & highlights.
+palette, verse-anchored notes & highlights, and the tagged Greek/Hebrew
+originals with hover word-linking and click-through lexicons.
 
 ## Build & bootstrap
 
 ```sh
 cargo build --release
-sh data/fetch.sh          # downloads WEB, KJV, ASV (all public domain)
-cargo run --release -- ingest --format usfx --code WEB --name "World English Bible" data/eng-web.usfx.xml
-cargo run --release -- ingest --format osis --code KJV --name "King James Version" data/eng-kjv.osis.xml
+sh data/fetch.sh          # downloads texts, tagged originals, lexicons, fonts
+```
+
+`fetch.sh` prints the exact ingest commands when it finishes. The English
+translations (WEB, KJV, ASV) are public domain; the tagged Greek (GRC) and
+Hebrew (HEB), plus the Strong's lexicons, come from STEPBible (CC BY 4.0):
+
+```sh
+cargo run --release -- ingest --format usfx  --code WEB --name "World English Bible" data/eng-web.usfx.xml
+cargo run --release -- ingest --format osis  --code KJV --name "King James Version"  data/eng-kjv.osis.xml
+cargo run --release -- ingest --format tagnt --code GRC --name "Greek NT (TAGNT)"  data/tagnt-Mat-Jhn.txt data/tagnt-Act-Rev.txt
+cargo run --release -- ingest --format tahot --code HEB --name "Hebrew OT (TAHOT)" data/tahot-*.txt
+cargo run --release -- ingest-lexicon data/tbesg.txt data/tbesh.txt
 ```
 
 The database lives at `$XDG_DATA_HOME/lampstand/lampstand.db` (override with
-`--db`).
+`--db`). With the originals and lexicons it is roughly 75 MB.
 
 ## GUI
 
@@ -62,6 +73,40 @@ Linked scrolling follows the selected verse: panes on the same channel
 scroll just enough to keep the cursor verse visible, so parallel
 translations stay aligned even when their verse lengths differ.
 
+## Original languages
+
+Set a pane's translation to `GRC` or `HEB` (`:t GRC`, `:t HEB`, or cycle with
+`Ctrl+T`) to read the tagged Greek NT or Hebrew OT. These panes render one
+word at a time:
+
+- **Hover** a word to see its gloss, transliteration, and decoded morphology
+  (`aorist active indicative, 3rd singular`, not `V-AAI-3S`). Every word in
+  the channel that shares its Strong's number lights up at the same time, so
+  putting a Greek pane beside another Greek pane — or beside itself across a
+  parallel passage — shows the repetitions at a glance.
+- **Click** a word to open its lexicon entry (lemma, transliteration, part of
+  speech, gloss, and a fuller definition). `Esc` closes the popup.
+
+Two honest limitations in this version:
+
+- **English word-linking is not wired up yet.** The hover link keys on
+  Strong's numbers, and our public-domain English texts (WEB, ASV) carry no
+  Strong's tags, so hovering a Greek word highlights other Greek words but not
+  the English. Cross-language linking waits on a tagged English text or
+  word-alignment data (a later phase); verse-level sync, notes, and highlights
+  work in original-language panes today.
+- **Hebrew is shown unpointed and letter-reversed by necessity.** egui has no
+  bidirectional text or complex-script shaping, so the Hebrew pane strips the
+  niqqud/cantillation marks and lays the consonants out right-to-left by hand.
+  It is readable and correctly linked, but it is not typographically polished
+  Hebrew. Greek is first-class. (If you have a Hebrew-shaping path you like,
+  this is the seam to improve.)
+
+Rendering Greek and Hebrew needs fonts with those glyphs; `fetch.sh` stages
+Noto Sans and Noto Sans Hebrew in `data/fonts`, and the GUI loads any
+`.ttf`/`.otf` it finds there (or in `$XDG_DATA_HOME/lampstand/fonts`) as
+fallback faces at startup.
+
 ## CLI usage
 
 ```sh
@@ -69,7 +114,10 @@ lampstand get "jn3.16"                 # all translations, interleaved
 lampstand get "rom 8:28-30" -t WEB     # one translation
 lampstand get "gen 1:1-2:3" -t KJV     # cross-chapter ranges work
 lampstand get "1co13" --blocks         # per-translation blocks
+lampstand get "jn 3:16" -t GRC         # tagged Greek (needs GRC ingested)
 lampstand search "living water"        # FTS5 full-text search
+lampstand lex G26                      # look up a Strong's number (G26 = ἀγάπη)
+lampstand lex H7225                    # Hebrew works too (H7225 = רֵאשִׁית)
 lampstand note add "jn 3:16" "houtos = manner, not degree"
 lampstand note ls "john 3"
 lampstand ls                           # ingested translations
@@ -104,10 +152,11 @@ re-ingestion.
 3. **Notes & highlights in the GUI** — verse cursor, visual selection,
    highlights, notes pane, Markdown export. ✅
 4. **Original languages** — ingest STEPBible TAGNT/TAHOT (CC BY 4.0: tagged
-   Greek/Hebrew with Strong's, lemma, morphology) into `tokens`; alignment
-   from the Berean Standard Bible interlinear tables and the Strong's-tagged
-   KJV; hover-highlight between panes; click-through to public-domain
-   lexicons (Strong's, Abbott-Smith, Dodson, abridged BDB).
+   Greek/Hebrew with Strong's, lemma, morphology) into `tokens`;
+   hover-highlight words sharing a Strong's number across panes;
+   click-through to the STEPBible brief lexicons (TBESG/TBESH). ✅
+   *English↔original word-linking still pending a tagged English text or
+   alignment data; Hebrew renders unpointed pending complex-script shaping.*
 5. **Word-level annotations** (token anchors) + presentation mode: a
    transparent draw-over-the-window overlay, `Esc` to clear, nothing stored.
 6. **Commentaries** (Matthew Henry, Gill, Barnes, JFB, Calvin — public
@@ -120,10 +169,18 @@ re-ingestion.
 | USFX | `--format usfx` | eBible.org XML; footnotes/cross-refs stripped |
 | OSIS | `--format osis` | SWORD ecosystem XML; milestone and container verses |
 | chapters-json | `--format chapters-json` | 66 books in canonical order, `{abbrev, chapters:[[...]]}` |
+| TAGNT | `--format tagnt` | STEPBible tagged Greek NT; fills `tokens` (Strong's, lemma, morph) |
+| TAHOT | `--format tahot` | STEPBible tagged Hebrew OT; fills `tokens`; multiple files per call |
 
-Texts are fetched from [seven1m/open-bibles](https://github.com/seven1m/open-bibles)
-and [thiagobodruk/bible](https://github.com/thiagobodruk/bible). All included
-translations are public domain.
+`ingest` takes several source files in one call (the tagged originals ship
+split across files); `ingest-lexicon` loads TBESG/TBESH lexicon files.
+
+Public-domain English texts are fetched from
+[seven1m/open-bibles](https://github.com/seven1m/open-bibles) and
+[thiagobodruk/bible](https://github.com/thiagobodruk/bible). The tagged
+originals and lexicons are from
+[STEPBible-Data](https://github.com/STEPBible/STEPBible-Data) (CC BY 4.0);
+fonts are Noto (SIL OFL).
 
 ## Toolchain note
 
